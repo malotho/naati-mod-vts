@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git perl curl \
+            build-essential gcc-14 cmake ninja-build git perl curl \
             libssl-dev libpcre2-dev zlib1g-dev libcrypt-dev
 
       - name: Checkout pinned naati and upstream nginx-module-vts v0.2.7
@@ -64,7 +64,7 @@ jobs:
       - name: Build naati with ADD_MODULES=naati-mod-vts
         working-directory: /tmp/naati-src
         run: |
-          make ADD_MODULES="${{ github.workspace }}" nginx
+          make CC=gcc-14 ADD_MODULES="${{ github.workspace }}" nginx
           ./build/sbin/nginx -V 2>&1 | grep -q -- "--add-module=${{ github.workspace }}"
 
       - name: Cache reference NGINX 1.30.8 + VTS v0.2.7
