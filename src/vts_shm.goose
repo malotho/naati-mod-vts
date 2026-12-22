@@ -25,44 +25,46 @@ let VTS_ST_TOMB: i64 = 2;
 let VTS_ST_INITING: i64 = 3;
 let VTS_ST_DELETING: i64 = 4;
 
-// Fixed offsets inside each SHM slot (all 8-byte aligned)
+// Fixed offsets inside each SHM slot (all 8-byte aligned).
+// Cache line 0 (0..63): immutable metadata while LIVE (read-only MESI-S across all cores).
 let VSO_STATE: i64 = 0;
 let VSO_HASH: i64 = 8;
 let VSO_META: i64 = 16;          // (group & 0xff) | ((klen & 0xffff) << 8)
-let VSO_LAST_MS: i64 = 24;
-let VSO_REQ: i64 = 32;
-let VSO_IN: i64 = 40;
-let VSO_OUT: i64 = 48;
-let VSO_1XX: i64 = 56;
-let VSO_2XX: i64 = 64;
-let VSO_3XX: i64 = 72;
-let VSO_4XX: i64 = 80;
-let VSO_5XX: i64 = 88;
-let VSO_REQ_MS: i64 = 96;
-let VSO_UP_MS: i64 = 104;
-let VSO_CMISS: i64 = 112;
-let VSO_CBYP: i64 = 120;
-let VSO_CEXP: i64 = 128;
-let VSO_CSTALE: i64 = 136;
-let VSO_CUPD: i64 = 144;
-let VSO_CREV: i64 = 152;
-let VSO_CHIT: i64 = 160;
-let VSO_CSCARCE: i64 = 168;
-let VSO_CMAX: i64 = 176;
-let VSO_CUSED: i64 = 184;
-let VSO_HREQ_N: i64 = 192;
-let VSO_HUP_N: i64 = 200;
-let VSO_HREQ_CNT: i64 = 208;     // 32 * 8 = 256
-let VSO_HUP_CNT: i64 = 464;      // 32 * 8 = 256
-let VSO_HREQ_MS: i64 = 720;      // 32 * 8 = 256
-let VSO_HUP_MS: i64 = 976;       // 32 * 8 = 256
-let VSO_KEY_SEQ: i64 = 1232;     // seqlock [8B ver][256B key] -> ends at 1496
+let VSO_HREQ_N: i64 = 24;
+let VSO_HUP_N: i64 = 32;
+// Cache line 1+ (64..): mutable counters (isolated from read-only lookup metadata).
+let VSO_LAST_MS: i64 = 64;
+let VSO_REQ: i64 = 72;
+let VSO_IN: i64 = 80;
+let VSO_OUT: i64 = 88;
+let VSO_1XX: i64 = 96;
+let VSO_2XX: i64 = 104;
+let VSO_3XX: i64 = 112;
+let VSO_4XX: i64 = 120;
+let VSO_5XX: i64 = 128;
+let VSO_REQ_MS: i64 = 136;
+let VSO_UP_MS: i64 = 144;
+let VSO_CMISS: i64 = 152;
+let VSO_CBYP: i64 = 160;
+let VSO_CEXP: i64 = 168;
+let VSO_CSTALE: i64 = 176;
+let VSO_CUPD: i64 = 184;
+let VSO_CREV: i64 = 192;
+let VSO_CHIT: i64 = 200;
+let VSO_CSCARCE: i64 = 208;
+let VSO_CMAX: i64 = 216;
+let VSO_CUSED: i64 = 224;
+let VSO_HREQ_CNT: i64 = 256;     // 32 * 8 = 256 (cache-line aligned)
+let VSO_HUP_CNT: i64 = 512;      // 32 * 8 = 256
+let VSO_HREQ_MS: i64 = 768;      // 32 * 8 = 256 (immutable while LIVE)
+let VSO_HUP_MS: i64 = 1024;      // 32 * 8 = 256 (immutable while LIVE)
+let VSO_KEY_SEQ: i64 = 1280;     // seqlock [8B ver][256B key] -> ends at 1544
 let VTS_KEY_MAX: i64 = 256;
-let VSO_RTQ_POS: i64 = 1496;     // monotonic ring write index for request times
-let VSO_UTQ_POS: i64 = 1504;     // monotonic ring write index for upstream response times
-let VSO_RTQ: i64 = 1512;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
-let VSO_UTQ: i64 = 2024;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
-let VSO_STATUS: i64 = 2536;      // optional (status_n + 1) * 8 bytes for measure_status_codes
+let VSO_RTQ_POS: i64 = 1544;     // monotonic ring write index for request times
+let VSO_UTQ_POS: i64 = 1552;     // monotonic ring write index for upstream response times
+let VSO_RTQ: i64 = 1560;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
+let VSO_UTQ: i64 = 2072;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
+let VSO_STATUS: i64 = 2584;      // optional (status_n + 1) * 8 bytes for measure_status_codes
 let VTS_TQ_LEN: i64 = 64;
 
 // Active SHM zone state (persisted in master across reloads when name & size unchanged)
@@ -77,7 +79,7 @@ var vts_shm_seed: u64 = 0;
 var vts_worker_idx: i64 = 0;
 var vts_next_dump_mono: i64 = 0;
 
-// Per-worker direct-mapped key -> slot cache (128 entries)
+// Per-worker direct-mapped key -> slot cache (128 entries) including immutable histogram bounds
 struct VtsWCache {
     gen: i64 = -1,
     slot: i64 = -1,
@@ -85,8 +87,32 @@ struct VtsWCache {
     group: i64 = -1,
     klen: i64 = 0,
     key: u8[..256] = [],
+    hreq_n: i64 = 0,
+    hreq_ms: i64[32] = [0; 32],
+    last_ms: i64 = 0,
 }
 var vts_wcache: VtsWCache[>..<] = [];
+
+// Per-worker tick write-combining batch buffer (16 direct-mapped slots, flushed every event-loop tick
+// and immediately before any read via /status, limit_traffic, $vts_*, or worker exit).
+struct VtsWbSlot {
+    gen: i64 = -1,
+    slot: i64 = -1,
+    req: i64 = 0,
+    in_b: i64 = 0,
+    out_b: i64 = 0,
+    s1: i64 = 0, s2: i64 = 0, s3: i64 = 0, s4: i64 = 0, s5: i64 = 0,
+    req_ms: i64 = 0,
+    last_ms: i64 = 0,
+    c_miss: i64 = 0, c_bypass: i64 = 0, c_exp: i64 = 0, c_stale: i64 = 0,
+    c_upd: i64 = 0, c_rev: i64 = 0, c_hit: i64 = 0, c_scarce: i64 = 0,
+    hn: i64 = 0,
+    hcnt: i64[32] = [0; 32],
+    tq_n: i64 = 0,
+    tq_w: i64[4] = [0; 4],
+}
+var vts_wb: VtsWbSlot[>..<] = [];
+var vts_wb_dirty: bool = false;
 
 // Snapshot of a node's counters read from SHM for display/variable/limit use
 struct VtsSnap {
@@ -413,14 +439,101 @@ fn vts_wcache_ensure() {
     if vts_wcache.len == 0 {
         for i in 128 { vts_wcache.push(VtsWCache {}); }
     }
+    if vts_wb.len == 0 {
+        for i in 16 { vts_wb.push(VtsWbSlot {}); }
+    }
 }
 
-// Find existing live slot for (group, key); returns -1 if not found.
-fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
+fn vts_wcache_fill_hist(cw: VtsWCache&, slot: i64) {
+    let off = vts_slot_off(slot);
+    var hn = shm_load(vts_shm, off + VSO_HREQ_N);
+    if hn < 0 { hn = 0; }
+    if hn > VTS_BUCKET_MAX { hn = VTS_BUCKET_MAX; }
+    cw.hreq_n = hn;
+    for bi in hn { cw.hreq_ms[bi] = shm_load(vts_shm, off + VSO_HREQ_MS + bi * 8); }
+    cw.last_ms = 0;
+}
+
+fn vts_wb_clear(wi: i64) {
+    var e .= vts_wb[wi];
+    e.req = 0;
+    e.in_b = 0; e.out_b = 0;
+    e.s1 = 0; e.s2 = 0; e.s3 = 0; e.s4 = 0; e.s5 = 0;
+    e.req_ms = 0; e.last_ms = 0;
+    e.c_miss = 0; e.c_bypass = 0; e.c_exp = 0; e.c_stale = 0;
+    e.c_upd = 0; e.c_rev = 0; e.c_hit = 0; e.c_scarce = 0;
+    for bi in e.hn { e.hcnt[bi] = 0; }
+    e.hn = 0;
+    e.tq_n = 0;
+}
+
+fn vts_wb_flush_one(wi: i64) {
+    var e .= vts_wb[wi];
+    if e.req == 0 { return; }
+    let slot = e.slot;
+    let gen = e.gen;
+    let req = e.req;
+    if vts_shm < 0 || slot < 0 || slot >= vts_shm_slots || shm_load(vts_shm, VTS_HDR_GEN) != gen {
+        vts_wb_clear(wi);
+        return;
+    }
+    let off = vts_slot_off(slot);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE {
+        vts_wb_clear(wi);
+        return;
+    }
+    if e.last_ms > shm_load(vts_shm, off + VSO_LAST_MS) {
+        vts_shm_store(vts_shm, off + VSO_LAST_MS, e.last_ms);
+    }
+    shm_add(vts_shm, off + VSO_REQ, req);
+    if e.in_b > 0 { shm_add(vts_shm, off + VSO_IN, e.in_b); }
+    if e.out_b > 0 { shm_add(vts_shm, off + VSO_OUT, e.out_b); }
+    if e.s1 > 0 { shm_add(vts_shm, off + VSO_1XX, e.s1); }
+    if e.s2 > 0 { shm_add(vts_shm, off + VSO_2XX, e.s2); }
+    if e.s3 > 0 { shm_add(vts_shm, off + VSO_3XX, e.s3); }
+    if e.s4 > 0 { shm_add(vts_shm, off + VSO_4XX, e.s4); }
+    if e.s5 > 0 { shm_add(vts_shm, off + VSO_5XX, e.s5); }
+    if e.req_ms > 0 { shm_add(vts_shm, off + VSO_REQ_MS, e.req_ms); }
+    if e.c_miss > 0 { shm_add(vts_shm, off + VSO_CMISS, e.c_miss); }
+    if e.c_bypass > 0 { shm_add(vts_shm, off + VSO_CBYP, e.c_bypass); }
+    if e.c_exp > 0 { shm_add(vts_shm, off + VSO_CEXP, e.c_exp); }
+    if e.c_stale > 0 { shm_add(vts_shm, off + VSO_CSTALE, e.c_stale); }
+    if e.c_upd > 0 { shm_add(vts_shm, off + VSO_CUPD, e.c_upd); }
+    if e.c_rev > 0 { shm_add(vts_shm, off + VSO_CREV, e.c_rev); }
+    if e.c_hit > 0 { shm_add(vts_shm, off + VSO_CHIT, e.c_hit); }
+    if e.c_scarce > 0 { shm_add(vts_shm, off + VSO_CSCARCE, e.c_scarce); }
+    for bi in e.hn {
+        if e.hcnt[bi] > 0 {
+            shm_add(vts_shm, off + VSO_HREQ_CNT + bi * 8, e.hcnt[bi]);
+        }
+    }
+    if e.tq_n > 0 {
+        let base = shm_add(vts_shm, off + VSO_RTQ_POS, e.tq_n) - e.tq_n;
+        for ti in e.tq_n {
+            let idx = (base + ti) & (VTS_TQ_LEN - 1);
+            vts_shm_store(vts_shm, off + VSO_RTQ + idx * 8, e.tq_w[ti]);
+        }
+    }
+    vts_wb_clear(wi);
+}
+
+fn vts_wb_flush_all() {
+    if !vts_wb_dirty { return; }
+    vts_wb_dirty = false;
+    for wi in vts_wb.len {
+        if vts_wb[wi].req > 0 { vts_wb_flush_one(wi); }
+    }
+}
+
+// Fast lookup returning both slot index and per-worker cache index (-1 if miss).
+fn vts_find_slot_ex(group: i64, key0: const u8[:], out_ci: i64&, out_gen: i64&) -> i64 {
+    out_ci = -1;
+    out_gen = -1;
     if vts_shm < 0 || vts_shm_slots <= 0 { return -1; }
     let key = if key0.len > VTS_KEY_MAX { key0[..VTS_KEY_MAX] } else { key0 };
     let h = vts_key_hash(group, key);
     let gen = shm_load(vts_shm, VTS_HDR_GEN);
+    out_gen = gen;
 
     vts_wcache_ensure();
     let ci = ((h as! u64) & 127) as i64;
@@ -428,6 +541,7 @@ fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
     if ce.gen == gen && ce.slot >= 0 && ce.hash == h && ce.group == group && ce.klen == key.len && ce.key[..] == key {
         let off = vts_slot_off(ce.slot);
         if shm_load(vts_shm, off + VSO_STATE) == VTS_ST_LIVE && shm_load(vts_shm, off + VSO_HASH) == h {
+            out_ci = ci;
             return ce.slot;
         }
     }
@@ -458,10 +572,19 @@ fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
             cw.klen = key.len;
             cw.key.clear();
             cw.key.append(key);
+            vts_wcache_fill_hist(cw, s);
+            out_ci = ci;
             return s;
         }
     }
     return -1;
+}
+
+// Find existing live slot for (group, key); returns -1 if not found.
+fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
+    var ci: i64 = -1;
+    var gen: i64 = -1;
+    return vts_find_slot_ex(group, key0, ci, gen);
 }
 
 // Find or create a slot for (group, key); initializes histogram thresholds from location li if created.
@@ -545,6 +668,7 @@ fn vts_get_or_create_slot(group: i64, key0: const u8[:], li: i64, created: bool&
                     cw.klen = key.len;
                     cw.key.clear();
                     cw.key.append(key);
+                    vts_wcache_fill_hist(cw, target);
                     return target;
                 }
                 break; // CAS race: retry probe loop
@@ -841,6 +965,7 @@ fn vts_worker_init(worker_idx: i64) {
 }
 
 fn vts_worker_exit() {
+    vts_wb_flush_all();
     if !vts_enable || !vts_dump || vts_shm < 0 { return; }
     if vts_worker_idx == 0 {
         vts_dump_execute();
@@ -858,6 +983,7 @@ fn vts_timer_wait(cur_ms: i32) -> i32 {
 }
 
 fn vts_timer_tick(now_ms: i64) {
+    if vts_wb_dirty { vts_wb_flush_all(); }
     if !vts_enable || !vts_dump || vts_shm < 0 || vts_worker_idx != 0 || vts_next_dump_mono <= 0 {
         return;
     }

@@ -17,21 +17,24 @@ import upstream.ucache;
 import ext.vts.vts_conf;
 import ext.vts.vts_shm;
 
-fn vts_find_server_name(r: Req&, out: u8[>..<]&) {
-    out.clear();
+// Zero-copy server zone key slice (no heap allocation on hot path).
+fn vts_server_name_slice(r: Req&) -> u8[:] {
     let li = r.loc;
     if li >= 0 && li < vts_locs.len {
         let L .= vts_locs[li];
         if L.filter == 1 && L.filter_host == 1 && r.host.len > 0 {
-            out.append(rq_s(r, r.host));
-            return;
+            return rq_s(r, r.host);
         }
     }
     if r.srv >= 0 && r.srv < hc_srvs.len && hc_srvs[r.srv].name.len > 0 {
-        out.append(hs(hc_srvs[r.srv].name));
-        return;
+        return hs(hc_srvs[r.srv].name);
     }
-    out.push('_');
+    return "_";
+}
+
+fn vts_find_server_name(r: Req&, out: u8[>..<]&) {
+    out.clear();
+    out.append(vts_server_name_slice(r));
 }
 
 fn vts_is_ignored_status(mask: u32, status: i64) -> bool {
@@ -98,8 +101,62 @@ fn vts_update_common(off: i64, status: i64, in_bytes: i64, out_bytes: i64, req_m
     else if cache_st == CS_SCARCE { shm_add(vts_shm, off + VSO_CSCARCE, 1); }
 }
 
+fn vts_wb_record(slot: i64, ci: i64, gen: i64, status: i64, in_bytes: i64, out_bytes: i64, req_ms: i64, now_ms: i64, cache_st: i64) {
+    let wi = slot & 15;
+    if vts_wb[wi].req > 0 && (vts_wb[wi].slot != slot || vts_wb[wi].gen != gen) {
+        vts_wb_flush_one(wi);
+    }
+    var e .= vts_wb[wi];
+    if e.req == 0 {
+        e.slot = slot;
+        e.gen = gen;
+        e.hn = vts_wcache[ci].hreq_n;
+        e.last_ms = now_ms;
+    } else if now_ms > e.last_ms {
+        e.last_ms = now_ms;
+    }
+    e.req++;
+    if in_bytes > 0 { e.in_b += in_bytes; }
+    if out_bytes > 0 { e.out_b += out_bytes; }
+    if status < 200 { e.s1++; }
+    else if status < 300 { e.s2++; }
+    else if status < 400 { e.s3++; }
+    else if status < 500 { e.s4++; }
+    else { e.s5++; }
+    if req_ms > 0 { e.req_ms += req_ms; }
+    let cw .= vts_wcache[ci];
+    for bi in cw.hreq_n {
+        if req_ms <= cw.hreq_ms[bi] { e.hcnt[bi]++; }
+    }
+    if e.tq_n < 4 {
+        e.tq_w[e.tq_n] = vts_pack_tq(now_ms, req_ms);
+        e.tq_n++;
+    }
+    if cache_st != 0 {
+        if cache_st == CS_MISS { e.c_miss++; }
+        else if cache_st == CS_BYPASS { e.c_bypass++; }
+        else if cache_st == CS_EXPIRED { e.c_exp++; }
+        else if cache_st == CS_STALE { e.c_stale++; }
+        else if cache_st == CS_UPDATING { e.c_upd++; }
+        else if cache_st == CS_REVALIDATED { e.c_rev++; }
+        else if cache_st == CS_HIT { e.c_hit++; }
+        else if cache_st == CS_SCARCE { e.c_scarce++; }
+    }
+    vts_wb_dirty = true;
+}
+
 fn vts_add_node(r: Req&, group: i64, key: const u8[:], status: i64, in_bytes: i64, out_bytes: i64, req_ms: i64, now_ms: i64, cache_st: i64, sc_slot: i64, up_ms: i64, is_up: bool, cmax: i64, cused: i64, is_cache: bool) {
     if key.len == 0 { return; }
+    // Fast write-combining path when slot is already cached and no immediate-visibility features apply.
+    if !is_up && !is_cache && sc_slot < 0 && vts_limit_rules.len == 0 {
+        var ci: i64 = -1;
+        var gen: i64 = -1;
+        let slot = vts_find_slot_ex(group, key, ci, gen);
+        if slot >= 0 && ci >= 0 {
+            vts_wb_record(slot, ci, gen, status, in_bytes, out_bytes, req_ms, now_ms, cache_st);
+            return;
+        }
+    }
     var created = false;
     let slot = vts_get_or_create_slot(group, key, r.loc, created);
     if slot < 0 { return; }
@@ -173,10 +230,9 @@ fn vts_log(r: Req&) {
         }
     }
 
-    // 1. serverZones
-    var sname: u8[>..<] = [];
-    vts_find_server_name(r, sname);
-    vts_add_node(r, VTS_GRP_NO, sname[..], status, in_b, out_b, req_ms, now_ms, cache_st, sc_slot, 0, false, 0, 0, false);
+    // 1. serverZones (zero-copy key slice)
+    let sname = vts_server_name_slice(r);
+    vts_add_node(r, VTS_GRP_NO, sname, status, in_b, out_b, req_ms, now_ms, cache_st, sc_slot, 0, false, 0, 0, false);
 
     // 2. upstreamZones (when stats_by_upstream on)
     if L.stats_by_upstream == 1 && c.up >= 0 {

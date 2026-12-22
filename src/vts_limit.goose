@@ -89,6 +89,7 @@ fn vts_check_limits(r: Req&, owner_loc: i64, is_filter: bool) -> i64 {
 
 fn vts_preaccess(r: Req&) -> i64 {
     if !vts_enable || vts_shm < 0 || vts_limit_rules.len == 0 { return RC_DECLINED; }
+    vts_wb_flush_all();
     let li = r.loc;
     if li < 0 || li >= vts_locs.len { return RC_DECLINED; }
     let L .= vts_locs[li];
@@ -246,6 +247,7 @@ fn vts_eval_set_expr(r: Req&, expr: const u8[:], out: u8[>..<]&) -> bool {
 
 fn vts_access(r: Req&) -> i64 {
     if !vts_enable || vts_shm < 0 || vts_set_rules.len == 0 { return RC_DECLINED; }
+    vts_wb_flush_all();
     let li = r.loc;
     if li < 0 || li >= vts_locs.len { return RC_DECLINED; }
     let L .= vts_locs[li];
@@ -270,6 +272,7 @@ fn vts_var_eval(r: Req&, mod: i64, midx: i64, out: u8[>..<]&) -> bool {
     if !vts_enable || vts_shm < 0 { return false; }
     if mod == VTS_UM_SET { return false; }
     if mod != VTS_UM_BUILTIN { return false; }
+    vts_wb_flush_all();
     var sname: u8[>..<] = [];
     vts_find_server_name(r, sname);
     let slot = vts_find_slot(VTS_GRP_NO, sname[..]);

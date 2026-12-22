@@ -893,6 +893,7 @@ fn vts_content(r: Req&, handler: i64) -> i64 {
     if (r.method & (M_GET | M_HEAD)) == 0 { return 405; }
     let drc = hn_discard_body(r);
     if drc != 0 { return drc; }
+    vts_wb_flush_all();
 
     let L .= vts_locs[r.loc];
     let uri = rq_s(r, r.uri);
