@@ -470,8 +470,8 @@ fn vts_reset_slot(slot: i64) -> bool {
 
 fn vts_delete_slot_if_group(slot: i64, grp: i64) -> bool {
     let off = vts_slot_off(slot);
-    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     if (shm_load(vts_shm, off + VSO_META) & 0xff) != grp { return false; }
     let pid = proc_getpid();
     let del_st = VTS_ST_DELETING | (pid << 8);
@@ -494,8 +494,8 @@ fn vts_delete_slot_if_group(slot: i64, grp: i64) -> bool {
 
 fn vts_reset_slot_if_group(slot: i64, grp: i64) -> bool {
     let off = vts_slot_off(slot);
-    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     if (shm_load(vts_shm, off + VSO_META) & 0xff) != grp { return false; }
     if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE || shm_load(vts_shm, off + VSO_EPOCH) != ep { return false; }
     shm_add(vts_shm, off + VSO_EPOCH, 1);
@@ -630,6 +630,7 @@ fn vts_find_slot_ex(group: i64, key0: const u8[:], out_ci: i64&, out_epoch: i64&
         }
         if st != VTS_ST_LIVE { continue; }
         let ep = shm_load(vts_shm, off + VSO_EPOCH);
+        if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { continue; }
         if shm_load(vts_shm, off + VSO_HASH) != h { continue; }
         let meta = shm_load(vts_shm, off + VSO_META);
         if (meta & 0xff) != group || ((meta >> 8) & 0xffff) != key.len { continue; }
@@ -660,8 +661,8 @@ fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
 }
 
 fn vts_slot_matches_live(off: i64, h: i64, group: i64, key: const u8[:], kbuf: u8[..256]&) -> bool {
-    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
     if shm_load(vts_shm, off + VSO_HASH) != h { return false; }
     let meta = shm_load(vts_shm, off + VSO_META);
     if (meta & 0xff) != group || ((meta >> 8) & 0xffff) != key.len { return false; }
@@ -752,6 +753,11 @@ fn vts_finish_init_slot(target: i64, start: i64, init_st: i64, h: i64, group: i6
             var st = shm_load(vts_shm, off + VSO_STATE);
             if (st & 0xff) == VTS_ST_INITING || (st & 0xff) == VTS_ST_DELETING {
                 st = vts_wait_transient_slot(s);
+                if (st & 0xff) == VTS_ST_INITING || (st & 0xff) == VTS_ST_DELETING {
+                    let _ = vts_delete_slot(target);
+                    created = false;
+                    return -2;
+                }
             }
             if st == VTS_ST_LIVE && vts_slot_matches_live(off, h, group, key, kbuf) {
                 let _ = vts_delete_slot(target);
@@ -853,8 +859,8 @@ fn vts_read_snap(slot: i64, out: VtsSnap&) -> bool {
     if vts_shm < 0 || slot < 0 || slot >= vts_shm_slots { return false; }
     let off = vts_slot_off(slot);
     for _ in 4 {
-        if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
         let ep1 = shm_load(vts_shm, off + VSO_EPOCH);
+        if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
         let meta = shm_load(vts_shm, off + VSO_META);
         let grp = meta & 0xff;
         let klen = (meta >> 8) & 0xffff;
