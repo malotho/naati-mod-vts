@@ -956,11 +956,8 @@ fn vts_handle_control(r: Req&, L: VtsLoc&, out: u8[>..<]&) {
         }
     } else if range == 2 {
         for s in vts_shm_slots {
-            let off = vts_slot_off(s);
-            if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { continue; }
-            if (shm_load(vts_shm, off + VSO_META) & 0xff) != grp { continue; }
-            if cmd == 2 { if vts_delete_slot(s) { cnt++; } }
-            else { if vts_reset_slot(s) { cnt++; } }
+            if cmd == 2 { if vts_delete_slot_if_group(s, grp) { cnt++; } }
+            else { if vts_reset_slot_if_group(s, grp) { cnt++; } }
         }
     } else if range == 3 {
         let slot = vts_find_slot(grp, zdec[..]);

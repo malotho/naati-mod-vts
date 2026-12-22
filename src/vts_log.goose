@@ -103,7 +103,7 @@ fn vts_update_common(off: i64, status: i64, in_bytes: i64, out_bytes: i64, req_m
 
 fn vts_wb_record(slot: i64, ci: i64, epoch: i64, status: i64, in_bytes: i64, out_bytes: i64, req_ms: i64, now_ms: i64, cache_st: i64) {
     let wi = slot & 15;
-    if vts_wb[wi].req > 0 && (vts_wb[wi].slot != slot || vts_wb[wi].epoch != epoch || vts_wb[wi].tq_n >= VTS_WB_TQ_MAX) {
+    if vts_wb[wi].req > 0 && (vts_wb[wi].slot != slot || vts_wb[wi].epoch != epoch) {
         vts_wb_flush_one(wi);
     }
     var e .= vts_wb[wi];
@@ -128,8 +128,8 @@ fn vts_wb_record(slot: i64, ci: i64, epoch: i64, status: i64, in_bytes: i64, out
     for bi in cw.hreq_n {
         if req_ms <= cw.hreq_ms[bi] { e.hcnt[bi]++; }
     }
-    e.tq_w[e.tq_n] = vts_pack_tq(now_ms, req_ms);
-    e.tq_n++;
+    e.tq_w[e.tq_pos & (VTS_TQ_LEN - 1)] = vts_pack_tq(now_ms, req_ms);
+    e.tq_pos++;
     if cache_st != 0 {
         if cache_st == CS_MISS { e.c_miss++; }
         else if cache_st == CS_BYPASS { e.c_bypass++; }

@@ -333,6 +333,7 @@ fn vts_parse_zone(n: i64) -> bool {
             var col = -1;
             for ch, k in rest { if ch == ':' { col = k; break; } }
             if col <= 0 { return hc_fail(n, str("invalid shared size \"", a, "\"")); }
+            if col > 128 { return hc_fail(n, str("shared zone name \"", rest[..col], "\" is too long")); }
             name.clear();
             name.append(rest[..col]);
             size = ngx_parse_size(rest[col + 1..]);
@@ -497,6 +498,8 @@ fn vts_parse_average_method(n: i64, li: i64) -> bool {
         let ms = ngx_parse_time(node_arg(n, 2), false);
         if ms < 0 { return hc_fail(n, str("invalid parameter \"", node_arg(n, 2), "\"")); }
         vts_locs[li].avg_period = ms;
+    } else {
+        vts_locs[li].avg_period = VTS_DEFAULT_AVG_PERIOD_MS;
     }
     vts_locs[li].set_avg_method = true;
     return true;

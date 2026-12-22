@@ -67,7 +67,6 @@ let VSO_RTQ: i64 = 1560;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
 let VSO_UTQ: i64 = 2072;         // 64 * 8 = 512 packed (dt_ms << 22) | dur_ms
 let VSO_STATUS: i64 = 2584;      // optional (status_n + 1) * 8 bytes for measure_status_codes
 let VTS_TQ_LEN: i64 = 64;
-let VTS_WB_TQ_MAX: i64 = 8;
 
 var vts_worker_idx: i64 = 0;
 var vts_next_dump_mono: i64 = 0;
@@ -101,8 +100,8 @@ struct VtsWbSlot {
     c_upd: i64 = 0, c_rev: i64 = 0, c_hit: i64 = 0, c_scarce: i64 = 0,
     hn: i64 = 0,
     hcnt: i64[32] = [0; 32],
-    tq_n: i64 = 0,
-    tq_w: i64[8] = [0; 8],
+    tq_pos: i64 = 0,
+    tq_w: i64[64] = [0; 64],
 }
 var vts_wb: VtsWbSlot[>..<] = [];
 var vts_wb_dirty: bool = false;
@@ -335,8 +334,9 @@ fn vts_repair_slot_if_dead(slot: i64, dead_pid: i32) {
     let owner = (st >> 8) as i32;
     let is_dead = (dead_pid > 0 && owner == dead_pid) || (owner > 0 && proc_kill(owner, 0) == -3);
     if !is_dead { return; }
-    // Claim exclusive ownership BEFORE touching VSO_KEY_SEQ so a racing live writer cannot be clobbered.
-    let rep_st = VTS_ST_DELETING | (proc_getpid() << 8);
+    // Claim exclusive ownership BEFORE touching VSO_KEY_SEQ, preserving INITING/DELETING kind so
+    // VTS_HDR_USED remains exact even if this repairer itself crashes before transitioning to TOMB.
+    let rep_st = kind | (proc_getpid() << 8);
     if shm_cas(vts_shm, off + VSO_STATE, st, rep_st) == 0 { return; }
     shm_add(vts_shm, off + VSO_EPOCH, 1);
     let kver = shm_load(vts_shm, off + VSO_KEY_SEQ);
@@ -378,7 +378,7 @@ fn vts_write_key(off: i64, key: const u8[:]) -> bool {
     for _ in 16 {
         let ver = shm_load(vts_shm, off + VSO_KEY_SEQ);
         if (ver & 1) != 0 {
-            if shm_repair(vts_shm, off + VSO_KEY_SEQ, ver, buf[..]) >= 0 { return true; }
+            if shm_repair(vts_shm, off + VSO_KEY_SEQ, ver, buf[..]) != 0 { return true; }
             continue;
         }
         if shm_write_if(vts_shm, off + VSO_KEY_SEQ, ver, buf[..]) >= 0 { return true; }
@@ -468,6 +468,41 @@ fn vts_reset_slot(slot: i64) -> bool {
     return true;
 }
 
+fn vts_delete_slot_if_group(slot: i64, grp: i64) -> bool {
+    let off = vts_slot_off(slot);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
+    let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if (shm_load(vts_shm, off + VSO_META) & 0xff) != grp { return false; }
+    let pid = proc_getpid();
+    let del_st = VTS_ST_DELETING | (pid << 8);
+    if shm_cas(vts_shm, off + VSO_STATE, VTS_ST_LIVE, del_st) == 0 { return false; }
+    if shm_load(vts_shm, off + VSO_EPOCH) != ep || (shm_load(vts_shm, off + VSO_META) & 0xff) != grp {
+        // Slot was recycled into another group before our CAS; restore LIVE without modifying it.
+        let _ = shm_cas(vts_shm, off + VSO_STATE, del_st, VTS_ST_LIVE);
+        return false;
+    }
+    shm_add(vts_shm, off + VSO_EPOCH, 1);
+    vts_clear_slot_counters(off);
+    vts_shm_store(vts_shm, off + VSO_HASH, 0);
+    vts_shm_store(vts_shm, off + VSO_META, 0);
+    let _ = shm_cas(vts_shm, off + VSO_STATE, del_st, VTS_ST_TOMB);
+    let u = shm_add(vts_shm, VTS_HDR_USED, -1);
+    if u < 0 { vts_shm_store(vts_shm, VTS_HDR_USED, 0); }
+    shm_add(vts_shm, VTS_HDR_GEN, 1);
+    return true;
+}
+
+fn vts_reset_slot_if_group(slot: i64, grp: i64) -> bool {
+    let off = vts_slot_off(slot);
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
+    let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if (shm_load(vts_shm, off + VSO_META) & 0xff) != grp { return false; }
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE || shm_load(vts_shm, off + VSO_EPOCH) != ep { return false; }
+    shm_add(vts_shm, off + VSO_EPOCH, 1);
+    vts_clear_slot_counters(off);
+    return true;
+}
+
 fn vts_wcache_ensure() {
     if vts_wcache.len == 0 {
         for _ in 128 { vts_wcache.push(VtsWCache {}); }
@@ -496,7 +531,7 @@ fn vts_wb_clear(wi: i64) {
     e.c_upd = 0; e.c_rev = 0; e.c_hit = 0; e.c_scarce = 0;
     for bi in e.hn { e.hcnt[bi] = 0; }
     e.hn = 0;
-    e.tq_n = 0;
+    e.tq_pos = 0;
 }
 
 fn vts_wb_flush_one(wi: i64) {
@@ -511,7 +546,9 @@ fn vts_wb_flush_one(wi: i64) {
     }
     let off = vts_slot_off(slot);
     // Validate per-slot state and epoch (never dropped by unrelated deletions/evictions).
-    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE || shm_load(vts_shm, off + VSO_EPOCH) != epoch {
+    var st = shm_load(vts_shm, off + VSO_STATE);
+    if (st & 0xff) == VTS_ST_DELETING { st = vts_wait_transient_slot(slot); }
+    if st != VTS_ST_LIVE || shm_load(vts_shm, off + VSO_EPOCH) != epoch {
         vts_wb_clear(wi);
         return;
     }
@@ -540,11 +577,14 @@ fn vts_wb_flush_one(wi: i64) {
             shm_add(vts_shm, off + VSO_HREQ_CNT + bi * 8, e.hcnt[bi]);
         }
     }
-    if e.tq_n > 0 {
-        let base = shm_add(vts_shm, off + VSO_RTQ_POS, e.tq_n) - e.tq_n;
-        for ti in e.tq_n {
+    if e.tq_pos > 0 {
+        let n = if e.tq_pos < VTS_TQ_LEN { e.tq_pos } else { VTS_TQ_LEN };
+        let start = (e.tq_pos - n) & (VTS_TQ_LEN - 1);
+        let base = shm_add(vts_shm, off + VSO_RTQ_POS, n) - n;
+        for ti in n {
             let idx = (base + ti) & (VTS_TQ_LEN - 1);
-            vts_shm_store(vts_shm, off + VSO_RTQ + idx * 8, e.tq_w[ti]);
+            let w = e.tq_w[(start + ti) & (VTS_TQ_LEN - 1)];
+            vts_shm_store(vts_shm, off + VSO_RTQ + idx * 8, w);
         }
     }
     vts_wb_clear(wi);
@@ -619,8 +659,27 @@ fn vts_find_slot(group: i64, key0: const u8[:]) -> i64 {
     return vts_find_slot_ex(group, key0, ci, ep);
 }
 
-// Populate a claimed INITING slot, check strictly earlier probe positions for a concurrent duplicate,
-// and publish LIVE (or roll back to TOMB and return the earlier duplicate).
+fn vts_slot_matches_live(off: i64, h: i64, group: i64, key: const u8[:], kbuf: u8[..256]&) -> bool {
+    if shm_load(vts_shm, off + VSO_STATE) != VTS_ST_LIVE { return false; }
+    let ep = shm_load(vts_shm, off + VSO_EPOCH);
+    if shm_load(vts_shm, off + VSO_HASH) != h { return false; }
+    let meta = shm_load(vts_shm, off + VSO_META);
+    if (meta & 0xff) != group || ((meta >> 8) & 0xffff) != key.len { return false; }
+    if !vts_read_key(off, key.len, kbuf) { return false; }
+    return shm_load(vts_shm, off + VSO_STATE) == VTS_ST_LIVE && shm_load(vts_shm, off + VSO_EPOCH) == ep && kbuf[..] == key;
+}
+
+fn vts_abort_init_slot(toff: i64, init_st: i64) {
+    shm_add(vts_shm, toff + VSO_EPOCH, 1);
+    vts_shm_store(vts_shm, toff + VSO_HASH, 0);
+    vts_shm_store(vts_shm, toff + VSO_META, 0);
+    let _ = shm_cas(vts_shm, toff + VSO_STATE, init_st, VTS_ST_TOMB);
+}
+
+// Populate a claimed INITING slot and publish LIVE using a deadlock-free, sequentially consistent
+// 3-step duplicate check: (1) pre-publish scan [0..dist) waiting on INITING (aborting with -2 if
+// spin-wait times out), (2) pre-publish scan (dist..EMPTY) for already-LIVE duplicates, and
+// (3) post-publish scan [0..dist) deleting self if an earlier slot published concurrently.
 fn vts_finish_init_slot(target: i64, start: i64, init_st: i64, h: i64, group: i64, key: const u8[:], li: i64, created: bool&) -> i64 {
     let toff = vts_slot_off(target);
     let ep = shm_add(vts_shm, toff + VSO_EPOCH, 1);
@@ -642,44 +701,67 @@ fn vts_finish_init_slot(target: i64, start: i64, init_st: i64, h: i64, group: i6
     vts_shm_store(vts_shm, toff + VSO_HREQ_N, hn);
     vts_shm_store(vts_shm, toff + VSO_HUP_N, hn);
     if !vts_write_key(toff, key) {
-        shm_add(vts_shm, toff + VSO_EPOCH, 1);
-        vts_shm_store(vts_shm, toff + VSO_HASH, 0);
-        vts_shm_store(vts_shm, toff + VSO_META, 0);
-        let _ = shm_cas(vts_shm, toff + VSO_STATE, init_st, VTS_ST_TOMB);
+        vts_abort_init_slot(toff, init_st);
         return -1;
     }
 
-    // Strict probe-distance ordering check [0 .. dist(target)): prevents duplicate keys under concurrent
-    // delete + tomb reclamation without any possibility of deadlock.
     let dist = (target - start + vts_shm_slots) % vts_shm_slots;
     var kbuf: u8[..256] = [];
+
+    // Step 1: pre-publish scan [0..dist) waiting on any earlier transient slot (acyclic -> deadlock-free).
     for step in dist {
         let s = (start + step) % vts_shm_slots;
         let off = vts_slot_off(s);
         var st = shm_load(vts_shm, off + VSO_STATE);
         if (st & 0xff) == VTS_ST_INITING || (st & 0xff) == VTS_ST_DELETING {
             st = vts_wait_transient_slot(s);
-        }
-        if st == VTS_ST_LIVE && shm_load(vts_shm, off + VSO_HASH) == h {
-            let meta = shm_load(vts_shm, off + VSO_META);
-            if (meta & 0xff) == group && ((meta >> 8) & 0xffff) == key.len {
-                if vts_read_key(off, key.len, kbuf) && kbuf[..] == key {
-                    // Earlier slot won; abort our duplicate cleanly back to TOMB.
-                    shm_add(vts_shm, toff + VSO_EPOCH, 1);
-                    vts_shm_store(vts_shm, toff + VSO_HASH, 0);
-                    vts_shm_store(vts_shm, toff + VSO_META, 0);
-                    let _ = shm_cas(vts_shm, toff + VSO_STATE, init_st, VTS_ST_TOMB);
-                    created = false;
-                    return s;
-                }
+            if (st & 0xff) == VTS_ST_INITING || (st & 0xff) == VTS_ST_DELETING {
+                vts_abort_init_slot(toff, init_st);
+                return -2;
             }
+        }
+        if st == VTS_ST_LIVE && vts_slot_matches_live(off, h, group, key, kbuf) {
+            vts_abort_init_slot(toff, init_st);
+            created = false;
+            return s;
+        }
+    }
+
+    // Step 2: pre-publish non-waiting scan (dist..first EMPTY) for any already-LIVE duplicate.
+    for step in dist + 1..vts_shm_slots {
+        let s = (start + step) % vts_shm_slots;
+        let off = vts_slot_off(s);
+        let st = shm_load(vts_shm, off + VSO_STATE);
+        if st == VTS_ST_EMPTY { break; }
+        if st == VTS_ST_LIVE && vts_slot_matches_live(off, h, group, key, kbuf) {
+            vts_abort_init_slot(toff, init_st);
+            created = false;
+            return s;
         }
     }
 
     let _ = shm_cas(vts_shm, toff + VSO_STATE, init_st, VTS_ST_LIVE);
     shm_add(vts_shm, VTS_HDR_USED, 1);
-    created = true;
 
+    // Step 3: post-publish scan [0..dist) so any worker that claimed an earlier tombstone concurrently
+    // always wins and the higher-distance slot cleanly deletes itself (zero duplicates, zero double-deletes).
+    if dist > 0 {
+        for step in dist {
+            let s = (start + step) % vts_shm_slots;
+            let off = vts_slot_off(s);
+            var st = shm_load(vts_shm, off + VSO_STATE);
+            if (st & 0xff) == VTS_ST_INITING || (st & 0xff) == VTS_ST_DELETING {
+                st = vts_wait_transient_slot(s);
+            }
+            if st == VTS_ST_LIVE && vts_slot_matches_live(off, h, group, key, kbuf) {
+                let _ = vts_delete_slot(target);
+                created = false;
+                return s;
+            }
+        }
+    }
+
+    created = true;
     vts_wcache_ensure();
     let ci = ((h as! u64) & 127) as i64;
     var cw .= vts_wcache[ci];
@@ -712,7 +794,7 @@ fn vts_get_or_create_slot(group: i64, key0: const u8[:], li: i64, created: bool&
     let init_st = VTS_ST_INITING | (pid << 8);
     var kbuf: u8[..256] = [];
 
-    for _ in 4 {
+    for _ in 6 {
         var first_tomb: i64 = -1;
         var saw_transient = false;
         var retry = false;
@@ -728,14 +810,7 @@ fn vts_get_or_create_slot(group: i64, key0: const u8[:], li: i64, created: bool&
                 }
             }
             if st == VTS_ST_LIVE {
-                if shm_load(vts_shm, off + VSO_HASH) == h {
-                    let meta = shm_load(vts_shm, off + VSO_META);
-                    if (meta & 0xff) == group && ((meta >> 8) & 0xffff) == key.len {
-                        if vts_read_key(off, key.len, kbuf) && kbuf[..] == key {
-                            return s;
-                        }
-                    }
-                }
+                if vts_slot_matches_live(off, h, group, key, kbuf) { return s; }
                 continue;
             }
             if st == VTS_ST_TOMB {
@@ -748,7 +823,9 @@ fn vts_get_or_create_slot(group: i64, key0: const u8[:], li: i64, created: bool&
                 let expect = if first_tomb >= 0 { VTS_ST_TOMB } else { VTS_ST_EMPTY };
                 let toff = vts_slot_off(target);
                 if shm_cas(vts_shm, toff + VSO_STATE, expect, init_st) != 0 {
-                    return vts_finish_init_slot(target, start, init_st, h, group, key, li, created);
+                    let res = vts_finish_init_slot(target, start, init_st, h, group, key, li, created);
+                    if res == -2 { retry = true; break; }
+                    return res;
                 }
                 retry = true;
                 break;
@@ -758,7 +835,9 @@ fn vts_get_or_create_slot(group: i64, key0: const u8[:], li: i64, created: bool&
         if !saw_transient && first_tomb >= 0 {
             let toff = vts_slot_off(first_tomb);
             if shm_cas(vts_shm, toff + VSO_STATE, VTS_ST_TOMB, init_st) != 0 {
-                return vts_finish_init_slot(first_tomb, start, init_st, h, group, key, li, created);
+                let res = vts_finish_init_slot(first_tomb, start, init_st, h, group, key, li, created);
+                if res == -2 { continue; }
+                return res;
             }
         }
     }
@@ -1075,29 +1154,48 @@ fn vts_dump_restore() {
                 }
             }
             if ver == 2 && hrn > 0 {
+                var valid_hr = true;
                 for bi in hrn {
-                    let bms = vts_get_i64(payload, hr_pos + bi * 16);
-                    let bct = vts_get_i64(payload, hr_pos + bi * 16 + 8);
-                    if bms > 0 { vts_shm_store(vts_shm, off + VSO_HREQ_MS + bi * 8, bms); }
-                    if bct > 0 { shm_add(vts_shm, off + VSO_HREQ_CNT + bi * 8, bct); }
+                    if vts_get_i64(payload, hr_pos + bi * 16) <= 0 { valid_hr = false; break; }
                 }
-                vts_shm_store(vts_shm, off + VSO_HREQ_N, hrn);
+                if valid_hr {
+                    for bi in hrn {
+                        let bms = vts_get_i64(payload, hr_pos + bi * 16);
+                        let bct = vts_get_i64(payload, hr_pos + bi * 16 + 8);
+                        vts_shm_store(vts_shm, off + VSO_HREQ_MS + bi * 8, bms);
+                        if bct > 0 { shm_add(vts_shm, off + VSO_HREQ_CNT + bi * 8, bct); }
+                    }
+                    vts_shm_store(vts_shm, off + VSO_HREQ_N, hrn);
+                }
             }
             if ver == 2 && hun > 0 {
+                var valid_hu = true;
                 for bi in hun {
-                    let bms = vts_get_i64(payload, hu_pos + bi * 16);
-                    let bct = vts_get_i64(payload, hu_pos + bi * 16 + 8);
-                    if bms > 0 { vts_shm_store(vts_shm, off + VSO_HUP_MS + bi * 8, bms); }
-                    if bct > 0 { shm_add(vts_shm, off + VSO_HUP_CNT + bi * 8, bct); }
+                    if vts_get_i64(payload, hu_pos + bi * 16) <= 0 { valid_hu = false; break; }
                 }
-                vts_shm_store(vts_shm, off + VSO_HUP_N, hun);
+                if valid_hu {
+                    for bi in hun {
+                        let bms = vts_get_i64(payload, hu_pos + bi * 16);
+                        let bct = vts_get_i64(payload, hu_pos + bi * 16 + 8);
+                        vts_shm_store(vts_shm, off + VSO_HUP_MS + bi * 8, bms);
+                        if bct > 0 { shm_add(vts_shm, off + VSO_HUP_CNT + bi * 8, bct); }
+                    }
+                    vts_shm_store(vts_shm, off + VSO_HUP_N, hun);
+                }
             }
         }
     }
+    // Clear master's local lookup cache so workers forked afterward populate fresh hreq_n bounds.
+    vts_wcache.clear();
+    vts_wb.clear();
+    vts_wb_dirty = false;
 }
 
 fn vts_worker_init(worker_idx: i64) {
     vts_worker_idx = worker_idx;
+    vts_wcache.clear();
+    vts_wb.clear();
+    vts_wb_dirty = false;
     if !vts_enable || !vts_dump || vts_shm < 0 { return; }
     let per = if vts_dump_period_ms > 0 { vts_dump_period_ms } else { VTS_DEFAULT_DUMP_PERIOD_MS };
     vts_next_dump_mono = hio_mono_ms() + per;
@@ -1112,6 +1210,7 @@ fn vts_worker_exit() {
 }
 
 fn vts_timer_wait(cur_ms: i32) -> i32 {
+    if vts_wb_dirty { return 0; }
     if !vts_enable || !vts_dump || vts_shm < 0 || vts_worker_idx != 0 || vts_next_dump_mono <= 0 {
         return cur_ms;
     }

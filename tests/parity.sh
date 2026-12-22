@@ -380,12 +380,23 @@ curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/hello" >/dev/null
 curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/vars" >/dev/null
 AFTER_BAD=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
 [ -n "$AFTER_BAD" ] && echo "$AFTER_BAD" | grep -q '"alpha.local"'
-# Second bad SIGHUP: changes SHM zone size AND fails listener bind (listen on invalid IP), proving live SHM is not destroyed before commit
-sed 's/shared:vts_test:2m/shared:vts_test_new:4m/; s/listen 127.0.0.1:19102;/listen 203.0.113.1:19102;/' "$TMPD/naati/nginx.conf.bak" > "$TMPD/naati/nginx.conf"
+# Second bad SIGHUP: disables VTS AND fails listener bind (proving st_on and live SHM roll back cleanly!)
+sed '/vhost_traffic_status/d; s/listen 127.0.0.1:19102;/listen 203.0.113.1:19102;/' "$TMPD/naati/nginx.conf.bak" > "$TMPD/naati/nginx.conf"
 kill -HUP "$(cat "$TMPD/naati.pid")"
 sleep 0.5
-AFTER_BAD2=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
-echo "$AFTER_BAD2" | grep -q '"alpha.local"'
+# Kill a worker after bad SIGHUP that disabled VTS so respawned worker proves st_on was restored!
+WPID_HUP2=$(ps -o pid= --ppid "$MPID" | head -n 1 | tr -d ' ')
+if [ -n "$WPID_HUP2" ]; then
+    kill -9 "$WPID_HUP2"
+    sleep 0.5
+fi
+curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/hello" >/dev/null
+AFTER_BAD2=$(curl -fsS "http://127.0.0.1:19102/status")
+echo "$AFTER_BAD2" | perl -MJSON::PP -e '
+local $/; my $d = decode_json(<>);
+die "FAIL alpha.local missing after SHM/st_on rollback" unless exists $d->{serverZones}{"alpha.local"};
+die "FAIL st_on lost after rollback (connections.requests=0)" if ($d->{connections}{requests} // 0) <= 0;
+'
 # Good SIGHUP keeps counters
 mv "$TMPD/naati/nginx.conf.bak" "$TMPD/naati/nginx.conf"
 kill -HUP "$(cat "$TMPD/naati.pid")"
@@ -413,14 +424,21 @@ sleep 0.5
 "$NAATI_BIN" -p "$TMPD/naati" -c "$TMPD/naati/nginx.conf"
 sleep 0.5
 RESTORED=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
-echo "$RESTORED" | perl -MJSON::PP -e '
-local $/; my $d = decode_json(<>);
-my $c = $d->{"alpha.local"}{requestCounter} // 0;
-my $hm = $d->{"alpha.local"}{requestBuckets}{msecs} // [];
-die "FAIL dump restore counter=$c" if $c < 5;
+curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/hello" >/dev/null
+RESTORED2=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
+perl -MJSON::PP -e '
+my $d1 = decode_json($ARGV[0]);
+my $d2 = decode_json($ARGV[1]);
+my $c1 = $d1->{"alpha.local"}{requestCounter} // 0;
+my $c2 = $d2->{"alpha.local"}{requestCounter} // 0;
+my $hm = $d1->{"alpha.local"}{requestBuckets}{msecs} // [];
+my $hc1 = $d1->{"alpha.local"}{requestBuckets}{counters}[5] // 0;
+my $hc2 = $d2->{"alpha.local"}{requestBuckets}{counters}[5] // 0;
+die "FAIL dump restore counter=$c1" if $c1 < 5;
 die "FAIL dump restore lost histograms (count=" . scalar(@$hm) . ")" if scalar(@$hm) != 6;
-print "PASS dump restore preserved alpha.local requestCounter=$c and 6 histogram buckets\n";
-'
+die "FAIL post-restore request did not increment restored histogram ($hc1 -> $hc2)" if $hc2 <= $hc1;
+print "PASS dump restore preserved alpha.local requestCounter=$c1->$c2 and live histograms ($hc1->$hc2)\n";
+' "$RESTORED" "$RESTORED2"
 
 echo "=== 12. Verify high-cardinality SHM exhaustion does not crash ==="
 mkdir -p "$TMPD/flood/logs"
