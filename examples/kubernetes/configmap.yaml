@@ -1,0 +1,89 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: naati-vts-config
+  namespace: naati-vts
+  labels:
+    app.kubernetes.io/name: naati-vts
+data:
+  nginx.conf: |
+    load_module modules/ngx_http_vhost_traffic_status_module.so;
+
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr notice;
+
+    events {
+        worker_connections 2048;
+    }
+
+    http {
+        include /etc/nginx/mime.types;
+        default_type application/octet-stream;
+        access_log /dev/stdout;
+
+        sendfile on;
+        tcp_nopush on;
+        keepalive_timeout 65;
+
+        # Collapse dynamic URL segments into bounded route keys before VTS filters.
+        map $uri $route_group {
+            default        other;
+            /              home;
+            ~^/api/items   api_items;
+            ~^/api/orders  api_orders;
+        }
+
+        # Stateless Kubernetes pods omit vhost_traffic_status_dump because
+        # Prometheus rate() handles counter resets across pod restarts and rollouts.
+        vhost_traffic_status_zone shared:vts:8m;
+        vhost_traffic_status_measure_status_codes 200 201 404 429 500 503;
+        vhost_traffic_status_filter_max_node 64 routes;
+        vhost_traffic_status_average_method AMM 60s;
+        vhost_traffic_status_histogram_buckets 0.005 0.01 0.025 0.05 0.1 0.25 0.5 1;
+
+        # Public data plane (port 8080)
+        server {
+            listen 8080 default_server;
+            server_name _;
+
+            vhost_traffic_status_filter_by_host on;
+            vhost_traffic_status_filter_by_set_key $route_group routes;
+
+            location = /healthz {
+                vhost_traffic_status_bypass_stats on;
+                default_type text/plain;
+                return 200 "ok\n";
+            }
+
+            # Replace this block with proxy_pass to your in-cluster upstream Service.
+            location /api/ {
+                default_type application/json;
+                return 200 "{\"status\":\"ok\",\"route\":\"$route_group\"}\n";
+            }
+
+            location / {
+                default_type text/plain;
+                return 200 "naati + naati-mod-vts on Kubernetes\n";
+            }
+        }
+
+        # Internal metrics plane (port 8081), scraped by Prometheus ServiceMonitor.
+        server {
+            listen 8081;
+            server_name _;
+
+            access_log off;
+            vhost_traffic_status_bypass_stats on;
+
+            location ~* ^/status/control {
+                deny all;
+            }
+
+            location /status {
+                vhost_traffic_status_display;
+            }
+        }
+    }

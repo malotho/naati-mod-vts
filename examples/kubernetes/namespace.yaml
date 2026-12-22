@@ -1,0 +1,8 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: naati-vts
+  labels:
+    app.kubernetes.io/part-of: naati-mod-vts

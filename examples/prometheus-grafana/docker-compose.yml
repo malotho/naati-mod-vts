@@ -1,23 +1,54 @@
 # Copyright 2026 The naati-mod-vts Authors
 # SPDX-License-Identifier: Apache-2.0
+# Production-hardened non-root Compose example:
+# - Unprivileged UID 101 with read-only rootfs and dropped capabilities
+# - Normalized map-based VTS route keys (prevents cardinality explosion)
+# - /status/control denied by default
+# - Prometheus scraping + alerting rules + pre-provisioned Grafana dashboard
 
 services:
   backend-a:
-    image: ghcr.io/malotho/naati:0.1.12
+    image: ghcr.io/malotho/naati:0.1.12-unprivileged
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:uid=101,gid=0,mode=1777
+      - /var/cache/nginx:uid=101,gid=0,mode=0775
     volumes:
       - ./nginx/backend-a.conf:/etc/nginx/nginx.conf:ro
     restart: unless-stopped
 
   backend-b:
-    image: ghcr.io/malotho/naati:0.1.12
+    image: ghcr.io/malotho/naati:0.1.12-unprivileged
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:uid=101,gid=0,mode=1777
+      - /var/cache/nginx:uid=101,gid=0,mode=0775
     volumes:
       - ./nginx/backend-b.conf:/etc/nginx/nginx.conf:ro
     restart: unless-stopped
 
   naati:
+    # In production, replace `build:` with a pinned prebuilt release image:
+    # image: ghcr.io/malotho/naati-mod-vts:0.1.0-unprivileged
     build:
       context: ../..
-      dockerfile: examples/prometheus-grafana/Dockerfile
+      dockerfile: docker/Dockerfile.unprivileged
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:uid=101,gid=0,mode=1777
+      - /var/cache/nginx:uid=101,gid=0,mode=0775
     ports:
       - "${NAATI_HTTP_PORT:-8080}:8080"
       - "${NAATI_STATUS_PORT:-8081}:8081"
@@ -35,6 +66,7 @@ services:
       - "${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     depends_on:
       - naati
     restart: unless-stopped
@@ -44,6 +76,7 @@ services:
     ports:
       - "${GRAFANA_PORT:-3000}:3000"
     environment:
+      # Anonymous viewer is enabled for local demo convenience; enable auth in production.
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
       - GF_AUTH_DISABLE_LOGIN_FORM=true

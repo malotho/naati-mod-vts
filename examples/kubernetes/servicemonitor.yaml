@@ -1,0 +1,22 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+# Requires Prometheus Operator CRDs (kube-prometheus-stack / prometheus-operator).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: naati-vts
+  namespace: naati-vts
+  labels:
+    app.kubernetes.io/name: naati-vts
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: naati-vts
+  namespaceSelector:
+    matchNames:
+      - naati-vts
+  endpoints:
+    - port: metrics
+      path: /status/format/prometheus
+      interval: 15s
+      scrapeTimeout: 10s

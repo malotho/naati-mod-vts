@@ -1,0 +1,184 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: Differential Parity Gate (vs NGINX 1.30.8 + VTS v0.2.7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify NAATI_REF matches Dockerfiles
+        run: |
+          set -eu
+          REF=$(tr -d '[:space:]' < NAATI_REF)
+          test -n "$REF"
+          grep -q "ARG NAATI_REF=${REF}" Dockerfile
+          grep -q "ARG NAATI_REF=${REF}" docker/Dockerfile.unprivileged
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git perl curl \
+            libssl-dev libpcre2-dev zlib1g-dev libcrypt-dev
+
+      - name: Checkout pinned naati and upstream nginx-module-vts v0.2.7
+        run: |
+          set -eu
+          REF=$(tr -d '[:space:]' < NAATI_REF)
+          mkdir -p /tmp/naati-src
+          git -C /tmp/naati-src init
+          git -C /tmp/naati-src remote add origin https://github.com/malotho/naati.git
+          git -C /tmp/naati-src fetch --depth 1 origin "$REF"
+          git -C /tmp/naati-src checkout FETCH_HEAD
+          git clone --depth 1 --branch v0.2.7 https://github.com/vozlt/nginx-module-vts.git /tmp/ref-vts
+
+      - name: Cache pinned Goose compiler
+        id: cache-goose
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/naati-src/build/toolchain
+          key: goose-amd64-${{ hashFiles('NAATI_REF') }}
+
+      - name: Build pinned Goose compiler
+        if: steps.cache-goose.outputs.cache-hit != 'true'
+        working-directory: /tmp/naati-src
+        run: tools/build-goose.sh
+
+      - name: Build naati with ADD_MODULES=naati-mod-vts
+        working-directory: /tmp/naati-src
+        run: |
+          make ADD_MODULES="${{ github.workspace }}" nginx
+          ./build/sbin/nginx -V 2>&1 | grep -q -- "--add-module=${{ github.workspace }}"
+
+      - name: Cache reference NGINX 1.30.8 + VTS v0.2.7
+        id: cache-ref
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/ref-nginx
+          key: ref-nginx-1.30.8-vts-0.2.7-amd64
+
+      - name: Build reference NGINX 1.30.8 + vozlt/nginx-module-vts v0.2.7
+        if: steps.cache-ref.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          curl -fsSL https://nginx.org/download/nginx-1.30.8.tar.gz -o /tmp/nginx-1.30.8.tar.gz
+          tar -xzf /tmp/nginx-1.30.8.tar.gz -C /tmp
+          cd /tmp/nginx-1.30.8
+          ./configure --prefix=/tmp/ref-nginx --with-http_ssl_module --add-module=/tmp/ref-vts
+          make -j"$(nproc)"
+          make install
+
+      - name: Run 15-suite differential parity tests
+        run: sudo bash tests/parity.sh /tmp/naati-src/build/sbin/nginx /tmp/ref-nginx/sbin/nginx
+
+  docker-and-examples:
+    name: Docker Images, Kubernetes ConfigMap, and Compose E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build standard and unprivileged images
+        run: |
+          set -eu
+          docker build -t naati-mod-vts:ci -f Dockerfile .
+          docker build -t naati-mod-vts:ci-unpriv -f docker/Dockerfile.unprivileged .
+
+      - name: Smoke test standard image and default /status/control lockdown
+        run: |
+          set -eu
+          docker run --rm naati-mod-vts:ci naati -V 2>&1 | grep -q -- '--add-module=/mod-vts'
+          docker run --rm naati-mod-vts:ci nginx -t
+          cid=$(docker run -d -p 18080:80 -p 18081:8081 naati-mod-vts:ci)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18080/healthz >/dev/null && curl -fsS http://127.0.0.1:18081/status/format/prometheus >/dev/null && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18080/ >/dev/null
+          curl -fsS http://127.0.0.1:18081/status/format/prometheus | grep -q 'nginx_vts_info'
+          code=$(curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18081/status/control?cmd=delete&group=*')
+          test "$code" = "403"
+
+      - name: Smoke test unprivileged image, OpenShift UID, and Kubernetes ConfigMap under read-only rootfs
+        run: |
+          set -eu
+          uid=$(docker run --rm --entrypoint id naati-mod-vts:ci-unpriv -u)
+          test "$uid" = "101"
+
+          # OpenShift arbitrary UID check
+          cid_ocp=$(docker run -d -p 18082:8080 --user 1000650000:0 naati-mod-vts:ci-unpriv)
+          trap 'docker rm -f "$cid_ocp" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18082/healthz >/dev/null && break
+            sleep 0.5
+          done
+          docker rm -f "$cid_ocp" >/dev/null
+          trap - EXIT
+
+          # Extract exact nginx.conf from examples/kubernetes/configmap.yaml and boot under hardened K8s securityContext
+          perl -ne '
+            if (/^\s*nginx\.conf:\s*\|\s*$/) { $in = 1; next; }
+            if ($in) {
+              if (/^    (.*)$/) { print "$1\n"; }
+              elsif (/^\s*$/) { print "\n"; }
+              else { last; }
+            }
+          ' examples/kubernetes/configmap.yaml > /tmp/k8s-nginx.conf
+          test -s /tmp/k8s-nginx.conf
+
+          cid_k8s=$(docker run -d \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --tmpfs /tmp:uid=101,gid=0,mode=1777 \
+            --tmpfs /var/cache/nginx:uid=101,gid=0,mode=0775 \
+            -v /tmp/k8s-nginx.conf:/etc/nginx/nginx.conf:ro \
+            -p 18083:8080 -p 18084:8081 \
+            naati-mod-vts:ci-unpriv)
+          trap 'docker rm -f "$cid_k8s" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18083/healthz >/dev/null && curl -fsS http://127.0.0.1:18084/status/format/prometheus >/dev/null && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18083/api/items/42 | grep -q '"route":"api_items"'
+          curl -fsS http://127.0.0.1:18084/status/format/prometheus | grep -q 'filter_name="api_items"'
+          kcode=$(curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18084/status/control?cmd=delete&group=*')
+          test "$kcode" = "403"
+
+      - name: Run hardened Prometheus + Grafana Compose end-to-end validation
+        working-directory: examples/prometheus-grafana
+        run: |
+          set -eu
+          trap 'docker compose down -v >/dev/null 2>&1 || true' EXIT
+          NAATI_HTTP_PORT=18080 NAATI_STATUS_PORT=18081 PROMETHEUS_PORT=19090 GRAFANA_PORT=13000 \
+            docker compose up --build -d
+          NAATI_HTTP_PORT=18080 NAATI_STATUS_PORT=18081 PROMETHEUS_PORT=19090 GRAFANA_PORT=13000 \
+            ./validate.sh
+          if docker compose logs naati 2>&1 | grep -iE '\[emerg\]|\[alert\]|\[crit\]|\[error\]' | grep -v 'access forbidden by rule'; then
+            echo "FAIL unexpected naati error logs"; exit 1
+          fi
+          if docker compose logs prometheus 2>&1 | grep -iE 'level=ERROR'; then
+            echo "FAIL unexpected prometheus error logs"; exit 1
+          fi
+          if docker compose logs grafana 2>&1 | grep -iE 'level=error'; then
+            echo "FAIL unexpected grafana error logs"; exit 1
+          fi

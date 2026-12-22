@@ -1,0 +1,22 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Service
+metadata:
+  name: naati-vts
+  namespace: naati-vts
+  labels:
+    app.kubernetes.io/name: naati-vts
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: naati-vts
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 8081
+      targetPort: metrics
+      protocol: TCP

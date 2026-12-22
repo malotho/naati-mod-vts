@@ -1,0 +1,320 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+name: Release naati-mod-vts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-before-release:
+    name: Pre-Release Smoke Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify NAATI_REF consistency and smoke-test both Dockerfiles
+        run: |
+          set -eu
+          REF=$(tr -d '[:space:]' < NAATI_REF)
+          grep -q "ARG NAATI_REF=${REF}" Dockerfile
+          grep -q "ARG NAATI_REF=${REF}" docker/Dockerfile.unprivileged
+          docker build -t naati-mod-vts:rel-std -f Dockerfile .
+          docker build -t naati-mod-vts:rel-unpriv -f docker/Dockerfile.unprivileged .
+          docker run --rm naati-mod-vts:rel-std naati -V 2>&1 | grep -q -- '--add-module=/mod-vts'
+          docker run --rm naati-mod-vts:rel-std nginx -t
+          docker run --rm naati-mod-vts:rel-unpriv nginx -t
+          uid=$(docker run --rm --entrypoint id naati-mod-vts:rel-unpriv -u)
+          test "$uid" = "101"
+
+  docker-build:
+    name: Build Native Docker Images (${{ matrix.arch }})
+    needs: [smoke-before-release]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        run: |
+          REPO_LC=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          REF=$(tr -d '[:space:]' < NAATI_REF)
+          echo "image=ghcr.io/${REPO_LC}" >> "$GITHUB_OUTPUT"
+          echo "naati_ref=${REF}" >> "$GITHUB_OUTPUT"
+
+      - id: build-std
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            NAATI_REF=${{ steps.meta.outputs.naati_ref }}
+          outputs: type=image,"name=${{ steps.meta.outputs.image }}",push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'push' }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=vts-std-${{ matrix.arch }}
+          cache-to: type=gha,scope=vts-std-${{ matrix.arch }},mode=max
+
+      - id: build-unpriv
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: docker/Dockerfile.unprivileged
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            NAATI_REF=${{ steps.meta.outputs.naati_ref }}
+          outputs: type=image,"name=${{ steps.meta.outputs.image }}",push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'push' }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=vts-unpriv-${{ matrix.arch }}
+          cache-to: type=gha,scope=vts-unpriv-${{ matrix.arch }},mode=max
+
+      - name: Export image digests
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests-std /tmp/digests-unpriv
+          STD_DIGEST="${{ steps.build-std.outputs.digest }}"
+          UNPRIV_DIGEST="${{ steps.build-unpriv.outputs.digest }}"
+          touch "/tmp/digests-std/${STD_DIGEST#sha256:}"
+          touch "/tmp/digests-unpriv/${UNPRIV_DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: digests-std-${{ matrix.arch }}
+          path: /tmp/digests-std/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: digests-unpriv-${{ matrix.arch }}
+          path: /tmp/digests-unpriv/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker:
+    name: Merge & Push Multi-Arch Manifests
+    needs: [docker-build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digests-std-*
+          path: /tmp/digests-std
+          merge-multiple: true
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digests-unpriv-*
+          path: /tmp/digests-unpriv
+          merge-multiple: true
+
+      - name: Create multi-arch manifests (standard and unprivileged)
+        run: |
+          set -eu
+          VER="${GITHUB_REF_NAME#v}"
+          MINOR=$(printf '%s' "$VER" | awk -F. '{print $1 "." $2}')
+          REPO_LC=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          IMG="ghcr.io/${REPO_LC}"
+          IS_STABLE=1
+          case "$VER" in *-*) IS_STABLE=0 ;; esac
+
+          STD_SRCS=""
+          for f in /tmp/digests-std/*; do
+            STD_SRCS="$STD_SRCS ${IMG}@sha256:$(basename "$f")"
+          done
+          STD_TAGS="-t ${IMG}:${VER} -t ${IMG}:${MINOR}"
+          if [ "$IS_STABLE" = "1" ]; then
+            STD_TAGS="$STD_TAGS -t ${IMG}:latest"
+          fi
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $STD_TAGS $STD_SRCS
+          docker buildx imagetools inspect "${IMG}:${VER}"
+
+          UNPRIV_SRCS=""
+          for f in /tmp/digests-unpriv/*; do
+            UNPRIV_SRCS="$UNPRIV_SRCS ${IMG}@sha256:$(basename "$f")"
+          done
+          UNPRIV_TAGS="-t ${IMG}:${VER}-unprivileged -t ${IMG}:${MINOR}-unprivileged"
+          if [ "$IS_STABLE" = "1" ]; then
+            UNPRIV_TAGS="$UNPRIV_TAGS -t ${IMG}:unprivileged"
+          fi
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $UNPRIV_TAGS $UNPRIV_SRCS
+          docker buildx imagetools inspect "${IMG}:${VER}-unprivileged"
+
+  binaries:
+    name: Build Linux Release Tarballs (${{ matrix.arch }})
+    needs: [smoke-before-release]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install host Goose build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git perl
+
+      - name: Checkout pinned naati source
+        run: |
+          set -eu
+          REF=$(tr -d '[:space:]' < NAATI_REF)
+          mkdir -p /tmp/naati-src
+          git -C /tmp/naati-src init
+          git -C /tmp/naati-src remote add origin https://github.com/malotho/naati.git
+          git -C /tmp/naati-src fetch --depth 1 origin "$REF"
+          git -C /tmp/naati-src checkout FETCH_HEAD
+
+      - name: Cache pinned Goose compiler
+        id: cache-goose
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/naati-src/build/toolchain
+          key: goose-${{ matrix.arch }}-${{ hashFiles('NAATI_REF') }}
+
+      - name: Build pinned Goose compiler
+        if: steps.cache-goose.outputs.cache-hit != 'true'
+        working-directory: /tmp/naati-src
+        run: tools/build-goose.sh
+
+      - name: Emit naati + naati-mod-vts C source and runtime with FHS drop-in defaults
+        working-directory: /tmp/naati-src
+        run: |
+          set -eu
+          rm -f src/core/build_conf.goose
+          make src/core/build_conf.goose build/ext/ext_meta.goose build/runtime/goose_runtime.c \
+            ADD_MODULES="${{ github.workspace }}" \
+            PREFIX=/etc/nginx \
+            CONF_PATH=/etc/nginx/nginx.conf \
+            ERROR_LOG_PATH=/var/log/nginx/error.log \
+            HTTP_LOG_PATH=/var/log/nginx/access.log \
+            PID_PATH=/run/nginx.pid \
+            CLIENT_BODY_TEMP_PATH=/var/cache/nginx/client_temp \
+            PROXY_TEMP_PATH=/var/cache/nginx/proxy_temp \
+            FASTCGI_TEMP_PATH=/var/cache/nginx/fastcgi_temp \
+            UWSGI_TEMP_PATH=/var/cache/nginx/uwsgi_temp \
+            SCGI_TEMP_PATH=/var/cache/nginx/scgi_temp \
+            NGX_USER=nginx \
+            NGX_GROUP=nginx
+          mkdir -p build/obj build/sbin
+          build/toolchain/goose --stack-reserve 256M --include "$PWD/native/native.h" \
+            -o build/obj/nginx.c src/main.goose
+
+      - name: Compile in Debian 12 (glibc 2.36) and package tarball
+        env:
+          NAATI_ARCH: ${{ matrix.arch }}
+          VTS_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+        run: |
+          set -eu
+          VER="${VTS_VERSION#v}"
+          docker run --rm -v /tmp/naati-src:/tmp/naati-src -w /tmp/naati-src debian:bookworm-slim sh -eu -c '
+            apt-get update
+            apt-get install -y --no-install-recommends gcc libc6-dev libssl-dev libpcre2-dev zlib1g-dev libcrypt-dev
+            NGX_CC="gcc $(gcc -v 2>&1 | sed -n "s/^gcc version \(.*\)/\1/p")"
+            gcc -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -pie \
+              -Wno-unused-function -Wno-unused-variable \
+              -DNGX_COMPILER="\"$NGX_CC\"" -Ibuild/runtime \
+              build/obj/nginx.c build/runtime/goose_runtime.c \
+              -o build/sbin/naati -lm -pthread -lpcre2-8 -lssl -lcrypto -lz -lcrypt
+            ./build/sbin/naati -V 2>&1 | grep -q -- "--add-module="
+          '
+          mkdir -p dist
+          cp LICENSE dist/LICENSE-naati-mod-vts
+          tar -czf "dist/naati-mod-vts-${VER}-linux-${NAATI_ARCH}.tar.gz" \
+            -C /tmp/naati-src/build/sbin naati \
+            -C /tmp/naati-src LICENSE NOTICE THIRD_PARTY_LICENSES.md \
+            -C "${{ github.workspace }}/dist" LICENSE-naati-mod-vts
+          rm -f dist/LICENSE-naati-mod-vts
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release & SLSA Provenance
+    needs: [docker, binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d29409be # v2
+        with:
+          subject-path: "dist/*"
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: dist/*

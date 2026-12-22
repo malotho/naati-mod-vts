@@ -1,0 +1,51 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+
+groups:
+  - name: naati_vts
+    rules:
+      - alert: NaatiVtsTargetDown
+        expr: up{job="naati_vts"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "naati-mod-vts metrics target is down"
+          description: "Prometheus failed to scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: NaatiVtsHigh5xxRate
+        expr: |
+          sum by (host) (rate(nginx_vts_server_requests_total{host!="*",code="5xx"}[5m]))
+            / clamp_min(sum by (host) (rate(nginx_vts_server_requests_total{host!="*"}[5m])), 1e-9)
+          > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High 5xx error ratio on {{ $labels.host }}"
+          description: "5xx responses exceeded 5% of total traffic on host {{ $labels.host }}."
+
+      - alert: NaatiVtsHighLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, host) (rate(nginx_vts_server_request_duration_seconds_bucket{host!="*"}[5m]))
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 latency on {{ $labels.host }}"
+          description: "Request p99 latency exceeded 500ms on host {{ $labels.host }}."
+
+      - alert: NaatiVtsShmUsageHigh
+        expr: |
+          nginx_vts_main_shm_usage_bytes{shared="used_size"}
+            / clamp_min(nginx_vts_main_shm_usage_bytes{shared="max_size"}, 1)
+          > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "VTS shared memory zone above 85% capacity"
+          description: "Increase vhost_traffic_status_zone size or tighten filter_max_node / map normalization."
