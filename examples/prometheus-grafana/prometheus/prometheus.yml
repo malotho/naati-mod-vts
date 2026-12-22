@@ -1,0 +1,13 @@
+# Copyright 2026 The naati-mod-vts Authors
+# SPDX-License-Identifier: Apache-2.0
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: naati_vts
+    metrics_path: /status/format/prometheus
+    static_configs:
+      - targets:
+          - naati:8081

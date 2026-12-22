@@ -1,0 +1,136 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "nginx_vts_main_connections{status=\"active\"}", "legendFormat": "active", "refId": "A" }
+      ],
+      "title": "Active Connections",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(nginx_vts_server_requests_total{host!=\"*\"})", "legendFormat": "requests", "refId": "A" }
+      ],
+      "title": "Total Server Requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "nginx_vts_main_shm_usage_bytes{shared=\"used_size\"}", "legendFormat": "used", "refId": "A" }
+      ],
+      "title": "VTS Shared Memory Used",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(nginx_vts_cache_requests_total{status=\"hit\"}) / clamp_min(sum(nginx_vts_cache_requests_total{status=~\"hit|miss\"}), 1)", "legendFormat": "hit ratio", "refId": "A" }
+      ],
+      "title": "Cache Hit Ratio",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "targets": [
+        { "expr": "sum by (host, code) (rate(nginx_vts_server_requests_total{host!=\"*\"}[1m]))", "legendFormat": "{{host}} {{code}}", "refId": "A" }
+      ],
+      "title": "Server Requests / sec by Host and Status Class",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, host) (rate(nginx_vts_server_request_duration_seconds_bucket{host!=\"*\"}[1m])))", "legendFormat": "p50 {{host}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le, host) (rate(nginx_vts_server_request_duration_seconds_bucket{host!=\"*\"}[1m])))", "legendFormat": "p95 {{host}}", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host) (rate(nginx_vts_server_request_duration_seconds_bucket{host!=\"*\"}[1m])))", "legendFormat": "p99 {{host}}", "refId": "C" }
+      ],
+      "title": "Request Latency Quantiles by Host",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "targets": [
+        { "expr": "sum by (upstream, backend, code) (rate(nginx_vts_upstream_requests_total[1m]))", "legendFormat": "{{upstream}} {{backend}} {{code}}", "refId": "A" }
+      ],
+      "title": "Upstream Requests / sec by Pool and Backend",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "targets": [
+        { "expr": "sum by (filter_name, code) (rate(nginx_vts_filter_requests_total{filter=\"routes\"}[1m]))", "legendFormat": "{{filter_name}} {{code}}", "refId": "A" }
+      ],
+      "title": "Per-Route Filter Traffic (routes)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 9,
+      "targets": [
+        { "expr": "sum by (host, code) (nginx_vts_status_code_requests_total{host!=\"*\"})", "legendFormat": "{{host}} {{code}}", "refId": "A" }
+      ],
+      "title": "Cumulative Requests by Exact Status Code",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 10,
+      "targets": [
+        { "expr": "sum by (cache_zone, status) (nginx_vts_cache_requests_total{status=~\"hit|miss|expired|stale|bypass\"})", "legendFormat": "{{cache_zone}} {{status}}", "refId": "A" }
+      ],
+      "title": "Proxy Cache Outcomes",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["naati", "nginx", "vts"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "naati-mod-vts Overview",
+  "uid": "naati-mod-vts",
+  "version": 1
+}

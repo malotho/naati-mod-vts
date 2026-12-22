@@ -53,6 +53,10 @@ Endpoints:
 - `/status/format/html`
 - `/status/control?cmd=status|reset|delete&group=*|server|filter|upstream@group|upstream@alone|cache&zone=...`
 
+## Examples
+
+- [examples/prometheus-grafana](examples/prometheus-grafana/): runnable Docker Compose stack that builds `naati` with `naati-mod-vts`, load-balances two upstream backends with disk caching and quotas, scrapes `/status/format/prometheus` with Prometheus, opens a pre-provisioned Grafana dashboard, and includes an end-to-end `./validate.sh` suite.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
