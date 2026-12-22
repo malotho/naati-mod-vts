@@ -101,15 +101,15 @@ fn vts_update_common(off: i64, status: i64, in_bytes: i64, out_bytes: i64, req_m
     else if cache_st == CS_SCARCE { shm_add(vts_shm, off + VSO_CSCARCE, 1); }
 }
 
-fn vts_wb_record(slot: i64, ci: i64, gen: i64, status: i64, in_bytes: i64, out_bytes: i64, req_ms: i64, now_ms: i64, cache_st: i64) {
+fn vts_wb_record(slot: i64, ci: i64, epoch: i64, status: i64, in_bytes: i64, out_bytes: i64, req_ms: i64, now_ms: i64, cache_st: i64) {
     let wi = slot & 15;
-    if vts_wb[wi].req > 0 && (vts_wb[wi].slot != slot || vts_wb[wi].gen != gen) {
+    if vts_wb[wi].req > 0 && (vts_wb[wi].slot != slot || vts_wb[wi].epoch != epoch || vts_wb[wi].tq_n >= VTS_WB_TQ_MAX) {
         vts_wb_flush_one(wi);
     }
     var e .= vts_wb[wi];
     if e.req == 0 {
         e.slot = slot;
-        e.gen = gen;
+        e.epoch = epoch;
         e.hn = vts_wcache[ci].hreq_n;
         e.last_ms = now_ms;
     } else if now_ms > e.last_ms {
@@ -128,10 +128,8 @@ fn vts_wb_record(slot: i64, ci: i64, gen: i64, status: i64, in_bytes: i64, out_b
     for bi in cw.hreq_n {
         if req_ms <= cw.hreq_ms[bi] { e.hcnt[bi]++; }
     }
-    if e.tq_n < 4 {
-        e.tq_w[e.tq_n] = vts_pack_tq(now_ms, req_ms);
-        e.tq_n++;
-    }
+    e.tq_w[e.tq_n] = vts_pack_tq(now_ms, req_ms);
+    e.tq_n++;
     if cache_st != 0 {
         if cache_st == CS_MISS { e.c_miss++; }
         else if cache_st == CS_BYPASS { e.c_bypass++; }
@@ -150,10 +148,10 @@ fn vts_add_node(r: Req&, group: i64, key: const u8[:], status: i64, in_bytes: i6
     // Fast write-combining path when slot is already cached and no immediate-visibility features apply.
     if !is_up && !is_cache && sc_slot < 0 && vts_limit_rules.len == 0 {
         var ci: i64 = -1;
-        var gen: i64 = -1;
-        let slot = vts_find_slot_ex(group, key, ci, gen);
+        var epoch: i64 = -1;
+        let slot = vts_find_slot_ex(group, key, ci, epoch);
         if slot >= 0 && ci >= 0 {
-            vts_wb_record(slot, ci, gen, status, in_bytes, out_bytes, req_ms, now_ms, cache_st);
+            vts_wb_record(slot, ci, epoch, status, in_bytes, out_bytes, req_ms, now_ms, cache_st);
             return;
         }
     }
@@ -213,7 +211,14 @@ fn vts_log(r: Req&) {
     if vts_is_ignored_status(L.ignore_status, status) { return; }
 
     let c .= rc_of(r);
-    let in_b = r.head_len;
+    var in_b = r.head_len;
+    if c.h2s < 0 && c.h3s < 0 {
+        if c.up >= 0 && up_pool.items[c.up].cb_total > 0 {
+            in_b += up_pool.items[c.up].cb_total;
+        } else if r.content_length_n > 0 && c.cl_left >= 0 && c.cl_left <= r.content_length_n {
+            in_b += r.content_length_n - c.cl_left;
+        }
+    }
     let out_b = c.sent;
     let now_ms = ht_ms;
     var req_ms = now_ms - r.start_sec_ms;

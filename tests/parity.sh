@@ -22,7 +22,7 @@ cleanup() {
         kill "$p" 2>/dev/null || true
     done
     for f in "$TMPD"/*.pid; do
-        [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null || true
+        [ -f "$f" ] && kill "$(cat "$f" 2>/dev/null || true)" 2>/dev/null || true
     done
     sleep 0.2
     rm -rf "$TMPD"
@@ -352,25 +352,47 @@ for name_port in "ref:19101" "naati:19102"; do
     curl -fsS "http://127.0.0.1:${port}/status/control?cmd=delete&group=server&zone=beta.local" | grep -q '"processingReturn":true'
     AFTER_DEL=$(curl -fsS "http://127.0.0.1:${port}/status/control?cmd=status&group=server&zone=beta.local")
     [ "$AFTER_DEL" = "{}" ] || { echo "FAIL $name delete beta.local left: $AFTER_DEL"; exit 1; }
+    # Delete on nonexistent zone still returns processingReturn:true with processingCounts:0
+    curl -fsS "http://127.0.0.1:${port}/status/control?cmd=delete&group=server&zone=nonexistent.local" | grep -q '"processingReturn":true'
+    curl -fsS "http://127.0.0.1:${port}/status/control?cmd=delete&group=server&zone=nonexistent.local" | grep -q '"processingCounts":0'
+    # upstream@group control query matches upstream v0.2.7 (returns upstreamZones including ::nogroups)
+    UG_CTRL=$(curl -fsS "http://127.0.0.1:${port}/status/control?cmd=status&group=upstream@group&zone=*")
+    echo "$UG_CTRL" | grep -q '"backend_grp"' || { echo "FAIL $name upstream@group missing backend_grp: $UG_CTRL"; exit 1; }
+    echo "$UG_CTRL" | grep -q '::nogroups' || { echo "FAIL $name upstream@group missing ::nogroups: $UG_CTRL"; exit 1; }
 done
-echo "PASS /status/control (status, reset, delete)"
+echo "PASS /status/control (status, reset, delete, empty delete, upstream@group)"
 
-echo "=== 9. Verify SIGHUP reload preserves SHM counters and rolls back invalid config ==="
+echo "=== 9. Verify SIGHUP rollback (including worker respawn after failed SIGHUP) and counter preservation ==="
 BEFORE_HUP=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
-# Bad SIGHUP rollback
+# Bad SIGHUP rollback (syntax error)
 cp "$TMPD/naati/nginx.conf" "$TMPD/naati/nginx.conf.bak"
 echo "broken_directive_xyz;" >> "$TMPD/naati/nginx.conf"
 kill -HUP "$(cat "$TMPD/naati.pid")"
 sleep 0.5
+# Kill a worker RIGHT AFTER bad SIGHUP so master respawns it from rolled-back config (catches bank_restore bugs!)
+MPID=$(cat "$TMPD/naati.pid")
+WPID_HUP=$(ps -o pid= --ppid "$MPID" | head -n 1 | tr -d ' ')
+if [ -n "$WPID_HUP" ]; then
+    kill -9 "$WPID_HUP"
+    sleep 0.5
+fi
+curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/hello" >/dev/null
+curl -fsS -H "Host: alpha.local" "http://127.0.0.1:19102/vars" >/dev/null
 AFTER_BAD=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
 [ -n "$AFTER_BAD" ] && echo "$AFTER_BAD" | grep -q '"alpha.local"'
+# Second bad SIGHUP: changes SHM zone size AND fails listener bind (listen on invalid IP), proving live SHM is not destroyed before commit
+sed 's/shared:vts_test:2m/shared:vts_test_new:4m/; s/listen 127.0.0.1:19102;/listen 203.0.113.1:19102;/' "$TMPD/naati/nginx.conf.bak" > "$TMPD/naati/nginx.conf"
+kill -HUP "$(cat "$TMPD/naati.pid")"
+sleep 0.5
+AFTER_BAD2=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
+echo "$AFTER_BAD2" | grep -q '"alpha.local"'
 # Good SIGHUP keeps counters
 mv "$TMPD/naati/nginx.conf.bak" "$TMPD/naati/nginx.conf"
 kill -HUP "$(cat "$TMPD/naati.pid")"
 sleep 0.5
 AFTER_GOOD=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=server&zone=alpha.local")
 echo "$AFTER_GOOD" | grep -q '"alpha.local"'
-echo "PASS SIGHUP rollback and counter preservation"
+echo "PASS SIGHUP rollback (including post-rollback respawn & SHM staging) and counter preservation"
 
 echo "=== 10. Verify SIGKILL worker crash recovery ==="
 MPID=$(cat "$TMPD/naati.pid")
@@ -394,8 +416,10 @@ RESTORED=$(curl -fsS "http://127.0.0.1:19102/status/control?cmd=status&group=ser
 echo "$RESTORED" | perl -MJSON::PP -e '
 local $/; my $d = decode_json(<>);
 my $c = $d->{"alpha.local"}{requestCounter} // 0;
+my $hm = $d->{"alpha.local"}{requestBuckets}{msecs} // [];
 die "FAIL dump restore counter=$c" if $c < 5;
-print "PASS dump restore preserved alpha.local requestCounter=$c\n";
+die "FAIL dump restore lost histograms (count=" . scalar(@$hm) . ")" if scalar(@$hm) != 6;
+print "PASS dump restore preserved alpha.local requestCounter=$c and 6 histogram buckets\n";
 '
 
 echo "=== 12. Verify high-cardinality SHM exhaustion does not crash ==="
@@ -487,6 +511,111 @@ die "sum_key total_all missing" unless exists $n->{serverZones}{total_all};
 die "statusCodes 200 mismatch" unless ($n->{serverZones}{"extra.local"}{statusCodes}{200} // 0) == ($r->{serverZones}{"extra.local"}{statusCodes}{200} // 0);
 print "PASS extra directives (WMA, sum_key, measure_status_codes all, stats_by_upstream off)\n";
 ' "$TMPD/extra_ref.json" "$TMPD/extra_naati.json"
-kill -TERM "$(cat "$TMPD/extra_ref.pid")" "$(cat "$TMPD/extra_naati.pid")"
+[ -f "$TMPD/extra_ref.pid" ] && kill -TERM "$(cat "$TMPD/extra_ref.pid")" 2>/dev/null || true
+[ -f "$TMPD/extra_naati.pid" ] && kill -TERM "$(cat "$TMPD/extra_naati.pid")" 2>/dev/null || true
+sleep 0.3
 
-echo "ALL 13 VTS DIFFERENTIAL PARITY SUITES PASSED"
+echo "=== 14. Verify write-combining (vts_wb) does not drop server metrics on unrelated filter LRU eviction ==="
+mkdir -p "$TMPD/wb/logs"
+cat > "$TMPD/wb.conf" <<EOF
+user root;
+pid $TMPD/wb.pid;
+error_log $TMPD/wb/logs/error.log error;
+worker_processes 2;
+events { worker_connections 256; }
+http {
+    access_log off;
+    vhost_traffic_status_zone shared:wb_test:1m;
+    vhost_traffic_status_filter_max_node 2 uris;
+    server {
+        listen 127.0.0.1:19106;
+        server_name wb.local;
+        vhost_traffic_status_filter_by_set_key \$uri uris;
+        location / { return 200 "ok\n"; }
+        location /status { vhost_traffic_status_bypass_stats on; vhost_traffic_status_display; }
+    }
+}
+EOF
+"$NAATI_BIN" -p "$TMPD/wb" -c "$TMPD/wb.conf"
+sleep 0.4
+for i in $(seq 1 20); do
+    curl -fsS -H "Host: wb.local" "http://127.0.0.1:19106/wb$(( (i % 5) + 1 ))" >/dev/null
+done
+curl -fsS "http://127.0.0.1:19106/status" | perl -MJSON::PP -e '
+local $/; my $d = decode_json(<>);
+my $c = $d->{serverZones}{"wb.local"}{requestCounter} // 0;
+my $fn = scalar(keys %{$d->{filterZones}{uris} // {}});
+die "FAIL wb lost requests: got $c expected 20" if $c != 20;
+die "FAIL wb filter_max_node exceeded: got $fn expected <= 2" if $fn > 2;
+print "PASS vts_wb preserved all $c requests across LRU evictions (filter nodes=$fn)\n";
+'
+[ -f "$TMPD/wb.pid" ] && kill -TERM "$(cat "$TMPD/wb.pid")" 2>/dev/null || true
+sleep 0.3
+
+echo "=== 15. Verify HTML XSS hardening and Prometheus UTF-8 escaping ==="
+mkdir -p "$TMPD/sec/logs"
+cat > "$TMPD/sec.conf" <<EOF
+user root;
+pid $TMPD/sec.pid;
+error_log $TMPD/sec/logs/error.log error;
+worker_processes 1;
+events { worker_connections 256; }
+http {
+    access_log off;
+    vhost_traffic_status_zone shared:sec_test:1m;
+    server {
+        listen 127.0.0.1:19107;
+        server_name sec.local;
+        vhost_traffic_status_filter_by_set_key \$uri uris;
+        vhost_traffic_status_ignore_status 4xx;
+        location / { return 200 "ok\n"; }
+        location /count404 {
+            vhost_traffic_status_ignore_status off;
+            return 404 "counted\n";
+        }
+        location /status { vhost_traffic_status_bypass_stats on; vhost_traffic_status_display; }
+    }
+}
+EOF
+"$NAATI_BIN" -p "$TMPD/sec" -c "$TMPD/sec.conf"
+sleep 0.4
+curl -fsS "http://127.0.0.1:19107/%3Cimg%20src=x%20onerror=alert(1)%3E" >/dev/null
+curl -fsS "http://127.0.0.1:19107/bad%ff%fe" >/dev/null
+curl -sS "http://127.0.0.1:19107/count404" >/dev/null
+HTML_OUT=$(curl -fsS "http://127.0.0.1:19107/status/format/html")
+if echo "$HTML_OUT" | grep -q 'innerHTML'; then
+    echo "FAIL HTML dashboard still uses innerHTML"; exit 1
+fi
+PROM_OUT=$(curl -fsS "http://127.0.0.1:19107/status/format/prometheus")
+printf '%s' "$PROM_OUT" | perl -MEncode -e '
+local $/; my $raw = <>;
+eval { Encode::decode("UTF-8", $raw, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+die "FAIL Prometheus output contains invalid UTF-8: $@" if $@;
+my $want = chr(92) . chr(92) . "xFF" . chr(92) . chr(92) . "xFE";
+die "FAIL Prometheus missing double-backslash xFF/xFE escape" if index($raw, $want) < 0;
+print "PASS Prometheus output is valid UTF-8 with upstream double-backslash xHH escaping\n";
+'
+# Verify child location ignore_status off overrode server-level ignore_status 4xx
+curl -fsS "http://127.0.0.1:19107/status" | perl -MJSON::PP -e '
+local $/; my $d = decode_json(<>);
+my $c4 = $d->{serverZones}{"sec.local"}{responses}{"4xx"} // 0;
+die "FAIL child ignore_status off did not override server ignore_status 4xx (4xx=$c4)" if $c4 != 1;
+print "PASS child ignore_status off overrode server ignore_status 4xx\n";
+'
+# Verify duplicate directive in same block is rejected by -t
+cat > "$TMPD/dup.conf" <<EOF
+events {}
+http {
+    vhost_traffic_status_zone;
+    vhost_traffic_status on;
+    vhost_traffic_status off;
+    server { listen 127.0.0.1:19108; }
+}
+EOF
+if "$NAATI_BIN" -p "$TMPD/sec" -c "$TMPD/dup.conf" -t 2>/dev/null; then
+    echo "FAIL duplicate vhost_traffic_status directive was accepted"; exit 1
+fi
+echo "PASS HTML XSS hardening, Prometheus UTF-8 escaping, child ignore_status override, and duplicate rejection"
+[ -f "$TMPD/sec.pid" ] && kill -TERM "$(cat "$TMPD/sec.pid")" 2>/dev/null || true
+
+echo "ALL 15 VTS DIFFERENTIAL PARITY SUITES PASSED"

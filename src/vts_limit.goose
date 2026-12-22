@@ -168,7 +168,7 @@ fn vts_lookup_upstream_peer(group: i64, zone: const u8[:], weight: i64&, max_fai
             let p .= up_peers[b.p_start + k];
             if hs(p.name) == pname {
                 weight = p.weight; max_fails = p.max_fails; fail_timeout = p.fail_timeout;
-                backup = false; down = p.down || (p.max_fails > 0 && p.fails >= p.max_fails);
+                backup = false; down = p.down;
                 return true;
             }
         }
@@ -176,7 +176,7 @@ fn vts_lookup_upstream_peer(group: i64, zone: const u8[:], weight: i64&, max_fai
             let p .= up_peers[b.b_start + k];
             if hs(p.name) == pname {
                 weight = p.weight; max_fails = p.max_fails; fail_timeout = p.fail_timeout;
-                backup = true; down = p.down || (p.max_fails > 0 && p.fails >= p.max_fails);
+                backup = true; down = p.down;
                 return true;
             }
         }
@@ -210,6 +210,7 @@ fn vts_eval_set_expr(r: Req&, expr: const u8[:], out: u8[>..<]&) -> bool {
     if slot < 0 { return false; }
     var snap = VtsSnap {};
     if !vts_read_snap(slot, snap) { return false; }
+    if r.loc < 0 || r.loc >= vts_locs.len { return false; }
     let L .= vts_locs[r.loc];
     var val: i64 = 0;
     if member == "requestCounter" { val = snap.req; }
@@ -280,6 +281,7 @@ fn vts_var_eval(r: Req&, mod: i64, midx: i64, out: u8[>..<]&) -> bool {
     let off = vts_slot_off(slot);
     var val: i64 = 0;
     if midx == VTS_BV_RT {
+        if r.loc < 0 || r.loc >= vts_locs.len { return false; }
         var snap = VtsSnap {};
         if !vts_read_snap(slot, snap) { return false; }
         let L .= vts_locs[r.loc];

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Configuration compiler and reload bank for naati-mod-vts (vozlt/nginx-module-vts v0.2.7).
 import std;
+import core.sys;
 import core.ext_api;
 import conf.parse;
 import conf.values;
@@ -118,6 +119,22 @@ struct VtsLoc {
     lf_loc: i64 = -1,           // location index owning limit_filter_traffics (-1 none)
     sv_loc: i64 = -1,           // location index owning set_by_filter (-1 none)
     display: bool = false,
+    // Per-block directive-seen flags (never inherited across vts_loc_merge)
+    set_enable: bool = false,
+    set_filter: bool = false,
+    set_filter_host: bool = false,
+    set_filter_check_dup: bool = false,
+    set_limit: bool = false,
+    set_limit_check_dup: bool = false,
+    set_format: bool = false,
+    set_jsonp: bool = false,
+    set_sum_key: bool = false,
+    set_avg_method: bool = false,
+    set_bypass_limit: bool = false,
+    set_bypass_stats: bool = false,
+    set_stats_by_upstream: bool = false,
+    set_ignore_status: bool = false,
+    set_hist: bool = false,
 }
 
 // Active compiled configuration
@@ -131,7 +148,7 @@ var vts_filter_max_node: i64 = 0;
 var vts_filter_max_matches: HStr[>..<] = [];
 
 var vts_measure_all_codes: bool = false;
-var vts_measure_codes: i64[>..<] = []; // sorted list of measured status codes (empty = disabled)
+var vts_measure_codes: i64[>..<] = []; // sorted unique list of measured status codes (empty = disabled)
 
 var vts_dump: bool = false;
 var vts_dump_file: HStr = HStr {};
@@ -142,6 +159,21 @@ var vts_hist_vals: i64[>..<] = [];      // bucket thresholds in ms
 var vts_filter_rules: VtsFilterRule[>..<] = [];
 var vts_limit_rules: VtsLimitRule[>..<] = [];
 var vts_set_rules: VtsSetRule[>..<] = [];
+
+// Active SHM handle and metadata (managed transactionally across SIGHUP reload)
+var vts_shm: i32 = -1;
+var vts_shm_cur_name: u8[..128] = [];
+var vts_shm_cur_size: i64 = 0;
+var vts_shm_cur_sc_n: i64 = 0;
+var vts_shm_cur_codes: i64[>..<] = [];
+var vts_shm_slots: i64 = 0;
+var vts_shm_stride: i64 = 0;
+var vts_shm_load_ms: i64 = 0;
+var vts_shm_seed: u64 = 0;
+
+// Reload SHM staging handles
+var vts_shm_old: i32 = -1;
+var vts_shm_pend: i32 = -1;
 
 // Bank for SIGHUP rollback
 var vb_enable: bool = false;
@@ -161,6 +193,15 @@ var vb_hist_vals: i64[>..<] = [];
 var vb_filter_rules: VtsFilterRule[>..<] = [];
 var vb_limit_rules: VtsLimitRule[>..<] = [];
 var vb_set_rules: VtsSetRule[>..<] = [];
+
+var vb_shm_cur_name: u8[..128] = [];
+var vb_shm_cur_size: i64 = 0;
+var vb_shm_cur_sc_n: i64 = 0;
+var vb_shm_cur_codes: i64[>..<] = [];
+var vb_shm_slots: i64 = 0;
+var vb_shm_stride: i64 = 0;
+var vb_shm_load_ms: i64 = 0;
+var vb_shm_seed: u64 = 0;
 
 fn vts_reg_builtin(name: const u8[:], midx: i64) {
     let op = hc_var_op(name);
@@ -313,10 +354,11 @@ fn vts_parse_zone(n: i64) -> bool {
 }
 
 fn vts_parse_measure_codes(n: i64) -> bool {
-    vts_measure_codes.clear();
-    vts_measure_all_codes = false;
+    if vts_measure_codes.len > 0 || vts_measure_all_codes {
+        return hc_dir_fail(n, "is duplicate");
+    }
     let nargs = node_nargs(n);
-    if nargs == 0 || (nargs >= 1 && node_arg(n, 1) == "all") {
+    if nargs == 0 || (nargs >= 1 && lower_eq(node_arg(n, 1), "all")) {
         for c in 100..600 { vts_measure_codes.push(c); }
         vts_measure_all_codes = true;
         return true;
@@ -328,13 +370,16 @@ fn vts_parse_measure_codes(n: i64) -> bool {
         if c <= 0 { return hc_fail(n, str("invalid parameter \"", a, "\"")); }
         if c < prev { return hc_fail(n, "status codes must be ordered"); }
         if c < 100 || c > 599 { return hc_fail(n, str("invalid status_code \"", a, "\"")); }
-        vts_measure_codes.push(c);
-        prev = c;
+        if c != prev {
+            vts_measure_codes.push(c);
+            prev = c;
+        }
     }
     return true;
 }
 
 fn vts_parse_dump(n: i64) -> bool {
+    if vts_dump { return hc_dir_fail(n, "is duplicate"); }
     vts_dump = true;
     vts_dump_file = hc_full_name(node_arg(n, 1));
     if node_nargs(n) == 2 {
@@ -443,20 +488,23 @@ fn vts_parse_set_by_filter(n: i64, li: i64) -> bool {
 
 fn vts_parse_average_method(n: i64, li: i64) -> bool {
     vts_ensure_loc(li);
+    if vts_locs[li].set_avg_method { return hc_dir_fail(n, "is duplicate"); }
     let m = node_arg(n, 1);
-    if m == "AMM" { vts_locs[li].avg_method = VTS_AVG_AMM; }
-    else if m == "WMA" { vts_locs[li].avg_method = VTS_AVG_WMA; }
+    if lower_eq(m, "amm") { vts_locs[li].avg_method = VTS_AVG_AMM; }
+    else if lower_eq(m, "wma") { vts_locs[li].avg_method = VTS_AVG_WMA; }
     else { return hc_fail(n, str("invalid parameter \"", m, "\"")); }
     if node_nargs(n) == 2 {
         let ms = ngx_parse_time(node_arg(n, 2), false);
         if ms < 0 { return hc_fail(n, str("invalid parameter \"", node_arg(n, 2), "\"")); }
         vts_locs[li].avg_period = ms;
     }
+    vts_locs[li].set_avg_method = true;
     return true;
 }
 
 fn vts_parse_histogram_buckets(n: i64, li: i64) -> bool {
     vts_ensure_loc(li);
+    if vts_locs[li].set_hist { return hc_dir_fail(n, "is duplicate"); }
     let start = vts_hist_vals.len;
     var count: i64 = 0;
     for i in 1..node_nargs(n) + 1 {
@@ -469,21 +517,26 @@ fn vts_parse_histogram_buckets(n: i64, li: i64) -> bool {
     }
     vts_locs[li].hist_start = start;
     vts_locs[li].hist_n = count;
+    vts_locs[li].set_hist = true;
     return true;
 }
 
 fn vts_parse_ignore_status(n: i64, li: i64) -> bool {
     vts_ensure_loc(li);
+    if vts_locs[li].set_ignore_status { return hc_dir_fail(n, "is duplicate"); }
+    var mask: u32 = 0;
     for i in 1..node_nargs(n) + 1 {
         let a = node_arg(n, i);
-        if a == "1xx" { vts_locs[li].ignore_status |= VTS_IGN_1XX; }
-        else if a == "2xx" { vts_locs[li].ignore_status |= VTS_IGN_2XX; }
-        else if a == "3xx" { vts_locs[li].ignore_status |= VTS_IGN_3XX; }
-        else if a == "4xx" { vts_locs[li].ignore_status |= VTS_IGN_4XX; }
-        else if a == "5xx" { vts_locs[li].ignore_status |= VTS_IGN_5XX; }
-        else if a == "off" { vts_locs[li].ignore_status |= VTS_IGN_OFF; }
+        if lower_eq(a, "1xx") { mask |= VTS_IGN_1XX; }
+        else if lower_eq(a, "2xx") { mask |= VTS_IGN_2XX; }
+        else if lower_eq(a, "3xx") { mask |= VTS_IGN_3XX; }
+        else if lower_eq(a, "4xx") { mask |= VTS_IGN_4XX; }
+        else if lower_eq(a, "5xx") { mask |= VTS_IGN_5XX; }
+        else if lower_eq(a, "off") { mask |= VTS_IGN_OFF; }
         else { return hc_fail(n, str("invalid value \"", a, "\" in \"vhost_traffic_status_ignore_status\" directive")); }
     }
+    vts_locs[li].ignore_status = mask;
+    vts_locs[li].set_ignore_status = true;
     return true;
 }
 
@@ -511,34 +564,67 @@ fn vts_http_apply(n: i64, level: i64, li: i64, si: i64, handled: bool&) -> bool 
         return true;
     }
     if name == "vhost_traffic_status_display_format" {
+        if vts_locs[li].set_format { return hc_dir_fail(n, "is duplicate"); }
         let v = node_arg(n, 1);
-        if v == "json" { vts_locs[li].format = VTS_FMT_JSON; }
-        else if v == "html" { vts_locs[li].format = VTS_FMT_HTML; }
-        else if v == "jsonp" { vts_locs[li].format = VTS_FMT_JSONP; }
-        else if v == "prometheus" { vts_locs[li].format = VTS_FMT_PROMETHEUS; }
+        if lower_eq(v, "json") { vts_locs[li].format = VTS_FMT_JSON; }
+        else if lower_eq(v, "html") { vts_locs[li].format = VTS_FMT_HTML; }
+        else if lower_eq(v, "jsonp") { vts_locs[li].format = VTS_FMT_JSONP; }
+        else if lower_eq(v, "prometheus") { vts_locs[li].format = VTS_FMT_PROMETHEUS; }
         else { return hc_fail(n, str("invalid value \"", v, "\" in \"vhost_traffic_status_display_format\" directive")); }
+        vts_locs[li].set_format = true;
         return true;
     }
     if name == "vhost_traffic_status_display_jsonp" {
+        if vts_locs[li].set_jsonp { return hc_dir_fail(n, "is duplicate"); }
         vts_locs[li].jsonp = hs_add(node_arg(n, 1));
+        vts_locs[li].set_jsonp = true;
         return true;
     }
     if name == "vhost_traffic_status_display_sum_key" {
+        if vts_locs[li].set_sum_key { return hc_dir_fail(n, "is duplicate"); }
         vts_locs[li].sum_key = hs_add(node_arg(n, 1));
+        vts_locs[li].set_sum_key = true;
         return true;
     }
 
     var fl: i64 = 0;
     if !vts_parse_flag(n, fl) { return false; }
-    if name == "vhost_traffic_status" { vts_locs[li].enable = fl; return true; }
-    if name == "vhost_traffic_status_filter" { vts_locs[li].filter = fl; return true; }
-    if name == "vhost_traffic_status_filter_by_host" { vts_locs[li].filter_host = fl; return true; }
-    if name == "vhost_traffic_status_filter_check_duplicate" { vts_locs[li].filter_check_dup = fl; return true; }
-    if name == "vhost_traffic_status_limit" { vts_locs[li].limit = fl; return true; }
-    if name == "vhost_traffic_status_limit_check_duplicate" { vts_locs[li].limit_check_dup = fl; return true; }
-    if name == "vhost_traffic_status_bypass_limit" { vts_locs[li].bypass_limit = fl; return true; }
-    if name == "vhost_traffic_status_bypass_stats" { vts_locs[li].bypass_stats = fl; return true; }
-    if name == "vhost_traffic_status_stats_by_upstream" { vts_locs[li].stats_by_upstream = fl; return true; }
+    if name == "vhost_traffic_status" {
+        if vts_locs[li].set_enable { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].enable = fl; vts_locs[li].set_enable = true; return true;
+    }
+    if name == "vhost_traffic_status_filter" {
+        if vts_locs[li].set_filter { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].filter = fl; vts_locs[li].set_filter = true; return true;
+    }
+    if name == "vhost_traffic_status_filter_by_host" {
+        if vts_locs[li].set_filter_host { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].filter_host = fl; vts_locs[li].set_filter_host = true; return true;
+    }
+    if name == "vhost_traffic_status_filter_check_duplicate" {
+        if vts_locs[li].set_filter_check_dup { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].filter_check_dup = fl; vts_locs[li].set_filter_check_dup = true; return true;
+    }
+    if name == "vhost_traffic_status_limit" {
+        if vts_locs[li].set_limit { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].limit = fl; vts_locs[li].set_limit = true; return true;
+    }
+    if name == "vhost_traffic_status_limit_check_duplicate" {
+        if vts_locs[li].set_limit_check_dup { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].limit_check_dup = fl; vts_locs[li].set_limit_check_dup = true; return true;
+    }
+    if name == "vhost_traffic_status_bypass_limit" {
+        if vts_locs[li].set_bypass_limit { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].bypass_limit = fl; vts_locs[li].set_bypass_limit = true; return true;
+    }
+    if name == "vhost_traffic_status_bypass_stats" {
+        if vts_locs[li].set_bypass_stats { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].bypass_stats = fl; vts_locs[li].set_bypass_stats = true; return true;
+    }
+    if name == "vhost_traffic_status_stats_by_upstream" {
+        if vts_locs[li].set_stats_by_upstream { return hc_dir_fail(n, "is duplicate"); }
+        vts_locs[li].stats_by_upstream = fl; vts_locs[li].set_stats_by_upstream = true; return true;
+    }
     return hc_unsupported(n);
 }
 
@@ -571,6 +657,22 @@ fn vts_loc_merge(parent_li: i64, child_li: i64) {
     if C.lt_loc < 0 { C.lt_loc = P.lt_loc; }
     if C.lf_loc < 0 { C.lf_loc = P.lf_loc; }
     if C.sv_loc < 0 { C.sv_loc = P.sv_loc; }
+    // Child block's own directive-seen flags always start clear.
+    C.set_enable = false;
+    C.set_filter = false;
+    C.set_filter_host = false;
+    C.set_filter_check_dup = false;
+    C.set_limit = false;
+    C.set_limit_check_dup = false;
+    C.set_format = false;
+    C.set_jsonp = false;
+    C.set_sum_key = false;
+    C.set_avg_method = false;
+    C.set_bypass_limit = false;
+    C.set_bypass_stats = false;
+    C.set_stats_by_upstream = false;
+    C.set_ignore_status = false;
+    C.set_hist = false;
 }
 
 fn vts_dedup_filters() {
@@ -663,6 +765,19 @@ fn vts_loc_fast_cache_ok(li: i64) -> bool {
     return true;
 }
 
+fn vts_bank_clear_backup() {
+    vb_filter_max_matches.clear();
+    vb_measure_codes.clear();
+    vb_locs.clear();
+    vb_hist_vals.clear();
+    vb_filter_rules.clear();
+    vb_limit_rules.clear();
+    vb_set_rules.clear();
+    vb_shm_cur_name.clear();
+    vb_shm_cur_codes.clear();
+    vts_shm_old = -1;
+}
+
 fn vts_bank_save() {
     vb_enable = vts_enable;
     vb_zone_set = vts_zone_set;
@@ -681,6 +796,27 @@ fn vts_bank_save() {
     vb_filter_rules.clear(); for x in vts_filter_rules { vb_filter_rules.push(x); }
     vb_limit_rules.clear(); for x in vts_limit_rules { vb_limit_rules.push(x); }
     vb_set_rules.clear(); for x in vts_set_rules { vb_set_rules.push(x); }
+
+    // Snapshot active SHM handle and metadata; live SHM is never destroyed before commit.
+    vts_shm_old = vts_shm;
+    vts_shm_pend = -1;
+    vb_shm_cur_name.clear(); vb_shm_cur_name.append(vts_shm_cur_name[..]);
+    vb_shm_cur_size = vts_shm_cur_size;
+    vb_shm_cur_sc_n = vts_shm_cur_sc_n;
+    vb_shm_cur_codes.clear(); for x in vts_shm_cur_codes { vb_shm_cur_codes.push(x); }
+    vb_shm_slots = vts_shm_slots;
+    vb_shm_stride = vts_shm_stride;
+    vb_shm_load_ms = vts_shm_load_ms;
+    vb_shm_seed = vts_shm_seed;
+}
+
+// Called BEFORE vts_bank_restore() on failed SIGHUP: release ONLY candidate resources allocated
+// during the failed reload attempt; never touch vb_* backup vectors!
+fn vts_bank_discard() {
+    if vts_shm_pend >= 0 {
+        shm_destroy(vts_shm_pend);
+        vts_shm_pend = -1;
+    }
 }
 
 fn vts_bank_restore() {
@@ -701,17 +837,23 @@ fn vts_bank_restore() {
     vts_filter_rules.clear(); for x in vb_filter_rules { vts_filter_rules.push(x); }
     vts_limit_rules.clear(); for x in vb_limit_rules { vts_limit_rules.push(x); }
     vts_set_rules.clear(); for x in vb_set_rules { vts_set_rules.push(x); }
-    vts_bank_discard();
+
+    vts_shm = vts_shm_old;
+    vts_shm_cur_name.clear(); vts_shm_cur_name.append(vb_shm_cur_name[..]);
+    vts_shm_cur_size = vb_shm_cur_size;
+    vts_shm_cur_sc_n = vb_shm_cur_sc_n;
+    vts_shm_cur_codes.clear(); for x in vb_shm_cur_codes { vts_shm_cur_codes.push(x); }
+    vts_shm_slots = vb_shm_slots;
+    vts_shm_stride = vb_shm_stride;
+    vts_shm_load_ms = vb_shm_load_ms;
+    vts_shm_seed = vb_shm_seed;
+    vts_bank_clear_backup();
 }
 
-fn vts_bank_commit() { vts_bank_discard(); }
-
-fn vts_bank_discard() {
-    vb_filter_max_matches.clear();
-    vb_measure_codes.clear();
-    vb_locs.clear();
-    vb_hist_vals.clear();
-    vb_filter_rules.clear();
-    vb_limit_rules.clear();
-    vb_set_rules.clear();
+fn vts_bank_commit() {
+    if vts_shm_old >= 0 && vts_shm_old != vts_shm {
+        shm_destroy(vts_shm_old);
+    }
+    vts_shm_pend = -1;
+    vts_bank_clear_backup();
 }

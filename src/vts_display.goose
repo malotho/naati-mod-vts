@@ -23,11 +23,116 @@ let VTS_MAX_INT_STR = "18446744073709551615";
 
 fn vts_esc_json(out: u8[>..<]&, s: const u8[:]) {
     let hex = "0123456789abcdef";
+    var i: i64 = 0;
+    while i < s.len {
+        let ch = s[i];
+        if ch < 0x80 {
+            if ch == '"' { out.append("\\\""); }
+            else if ch == 92 { out.append("\\\\"); }
+            else if ch == 8 { out.append("\\b"); }
+            else if ch == 12 { out.append("\\f"); }
+            else if ch == 10 { out.append("\\n"); }
+            else if ch == 13 { out.append("\\r"); }
+            else if ch == 9 { out.append("\\t"); }
+            else if ch < 32 {
+                out.append("\\u00");
+                out.push(hex[ch >> 4]);
+                out.push(hex[ch & 15]);
+            } else {
+                out.push(ch);
+            }
+            i++;
+            continue;
+        }
+        var valid_len: i64 = 0;
+        if ch >= 0xc2 && ch <= 0xdf && i + 1 < s.len {
+            let b1 = s[i + 1];
+            if (b1 & 0xc0) == 0x80 { valid_len = 2; }
+        } else if ch >= 0xe0 && ch <= 0xef && i + 2 < s.len {
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 {
+                let cp = (((ch & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | (b2 & 0x3f);
+                if cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) { valid_len = 3; }
+            }
+        } else if ch >= 0xf0 && ch <= 0xf4 && i + 3 < s.len {
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
+                let cp = (((ch & 0x07) as u32) << 18) | (((b1 & 0x3f) as u32) << 12) | (((b2 & 0x3f) as u32) << 6) | (b3 & 0x3f);
+                if cp >= 0x10000 && cp <= 0x10ffff { valid_len = 4; }
+            }
+        }
+        if valid_len > 0 {
+            out.append(s[i..i + valid_len]);
+            i += valid_len;
+        } else {
+            out.append("\\u00");
+            out.push(hex[(ch >> 4) & 15]);
+            out.push(hex[ch & 15]);
+            i++;
+        }
+    }
+}
+
+fn vts_esc_prom(out: u8[>..<]&, s: const u8[:]) {
+    let hex = "0123456789ABCDEF";
+    var i: i64 = 0;
+    while i < s.len {
+        let b0 = s[i];
+        if b0 < 0x80 {
+            if b0 == 92 { out.append("\\\\"); }
+            else if b0 == '"' { out.append("\\\""); }
+            else if b0 == 10 { out.append("\\n"); }
+            else if b0 == 13 { out.append("\\\\x0D"); }
+            else { out.push(b0); }
+            i++;
+            continue;
+        }
+        // Validate strict RFC 3629 UTF-8; escape invalid bytes as \\xHH (matching upstream v0.2.7).
+        var valid_len: i64 = 0;
+        if b0 >= 0xc2 && b0 <= 0xdf && i + 1 < s.len {
+            let b1 = s[i + 1];
+            if (b1 & 0xc0) == 0x80 { valid_len = 2; }
+        } else if b0 >= 0xe0 && b0 <= 0xef && i + 2 < s.len {
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 {
+                let cp = (((b0 & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | (b2 & 0x3f);
+                if cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) { valid_len = 3; }
+            }
+        } else if b0 >= 0xf0 && b0 <= 0xf4 && i + 3 < s.len {
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
+                let cp = (((b0 & 0x07) as u32) << 18) | (((b1 & 0x3f) as u32) << 12) | (((b2 & 0x3f) as u32) << 6) | (b3 & 0x3f);
+                if cp >= 0x10000 && cp <= 0x10ffff { valid_len = 4; }
+            }
+        }
+        if valid_len > 0 {
+            out.append(s[i..i + valid_len]);
+            i += valid_len;
+        } else {
+            out.append("\\\\x");
+            out.push(hex[(b0 >> 4) & 15]);
+            out.push(hex[b0 & 15]);
+            i++;
+        }
+    }
+}
+
+fn vts_esc_js_str(out: u8[>..<]&, s: const u8[:]) {
+    let hex = "0123456789abcdef";
     for ch in s {
         if ch == '"' { out.append("\\\""); }
+        else if ch == 39 { out.append("\\u0027"); }
         else if ch == 92 { out.append("\\\\"); }
-        else if ch == 8 { out.append("\\b"); }
-        else if ch == 12 { out.append("\\f"); }
+        else if ch == '<' { out.append("\\u003c"); }
+        else if ch == '>' { out.append("\\u003e"); }
+        else if ch == '&' { out.append("\\u0026"); }
+        else if ch == '/' { out.append("\\/"); }
         else if ch == 10 { out.append("\\n"); }
         else if ch == 13 { out.append("\\r"); }
         else if ch == 9 { out.append("\\t"); }
@@ -38,26 +143,6 @@ fn vts_esc_json(out: u8[>..<]&, s: const u8[:]) {
         } else {
             out.push(ch);
         }
-    }
-}
-
-fn vts_esc_prom(out: u8[>..<]&, s: const u8[:]) {
-    for ch in s {
-        if ch == 92 { out.append("\\\\"); }
-        else if ch == '"' { out.append("\\\""); }
-        else if ch == 10 { out.append("\\n"); }
-        else { out.push(ch); }
-    }
-}
-
-fn vts_esc_html(out: u8[>..<]&, s: const u8[:]) {
-    for ch in s {
-        if ch == '&' { out.append("&amp;"); }
-        else if ch == '<' { out.append("&lt;"); }
-        else if ch == '>' { out.append("&gt;"); }
-        else if ch == '"' { out.append("&quot;"); }
-        else if ch == 39 { out.append("&#39;"); }
-        else { out.push(ch); }
     }
 }
 
@@ -187,7 +272,7 @@ fn vts_json_server_node(out: u8[>..<]&, label: const u8[:], snap: VtsSnap&, sc_c
             if v == 0 && vts_measure_all_codes { continue; }
             format(out, ",\"", code, "\":", v);
         }
-        out.append("}, ");
+        out.append("},");
     }
     format(out, "\"responses\":{\"1xx\":", snap.s1xx, ",\"2xx\":", snap.s2xx, ",\"3xx\":", snap.s3xx,
            ",\"4xx\":", snap.s4xx, ",\"5xx\":", snap.s5xx,
@@ -256,7 +341,8 @@ fn vts_read_sc_array(slot: i64, out: i64[>..<]&) {
     for i in vts_shm_cur_sc_n { out.push(shm_load(vts_shm, off + VSO_STATUS + i * 8)); }
 }
 
-fn vts_json_server_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) {
+fn vts_json_server_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64, omit_empty: bool) -> bool {
+    let start_len = out.len;
     out.append("\"serverZones\":{");
     var sum = VtsSnap {};
     var sum_sc: i64[>..<] = [];
@@ -291,9 +377,14 @@ fn vts_json_server_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) {
         vts_tq_merge(sum.rtq[..], sum.rtq_pos, snap.rtq[..], snap.rtq_pos, L.avg_period, now_ms);
         for k in sc.len { sum_sc[k] += sc[k]; }
     }
+    if first && omit_empty {
+        out.resize(start_len);
+        return false;
+    }
     if !first { out.push(','); }
     vts_json_server_node(out, hs(L.sum_key), sum, sum_sc[..], L, now_ms);
     out.push('}');
+    return true;
 }
 
 fn vts_json_filter_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) -> bool {
@@ -343,7 +434,7 @@ fn vts_json_filter_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) -> bool {
     return true;
 }
 
-fn vts_json_upstream_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) -> bool {
+fn vts_json_upstream_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64, include_alone: bool) -> bool {
     let start_len = out.len;
     out.append("\"upstreamZones\":{");
     var any_group = false;
@@ -369,8 +460,7 @@ fn vts_json_upstream_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) -> bool {
             let has = slot >= 0 && vts_read_snap(slot, snap);
             if !pfirst { out.push(','); }
             pfirst = false;
-            let dn = p.down || (p.max_fails > 0 && p.fails >= p.max_fails);
-            vts_json_upstream_node(out, pname, snap, has, p.weight, p.max_fails, p.fail_timeout, false, dn, L, now_ms);
+            vts_json_upstream_node(out, pname, snap, has, p.weight, p.max_fails, p.fail_timeout, false, p.down, L, now_ms);
         }
         for k in b.b_n {
             let p .= up_peers[b.b_start + k];
@@ -380,28 +470,29 @@ fn vts_json_upstream_zones(out: u8[>..<]&, L: VtsLoc&, now_ms: i64) -> bool {
             let has = slot >= 0 && vts_read_snap(slot, snap);
             if !pfirst { out.push(','); }
             pfirst = false;
-            let dn = p.down || (p.max_fails > 0 && p.fails >= p.max_fails);
-            vts_json_upstream_node(out, pname, snap, has, p.weight, p.max_fails, p.fail_timeout, true, dn, L, now_ms);
+            vts_json_upstream_node(out, pname, snap, has, p.weight, p.max_fails, p.fail_timeout, true, p.down, L, now_ms);
         }
         out.push(']');
     }
 
     // Standalone upstreams (::nogroups)
-    var has_ua = false;
-    for s in vts_shm_slots {
-        if !vts_read_snap(s, snap) { continue; }
-        if snap.group != VTS_GRP_UA { continue; }
-        if !has_ua {
-            if any_group { out.push(','); }
-            any_group = true;
-            has_ua = true;
-            out.append("\"::nogroups\":[");
-        } else {
-            out.push(',');
+    if include_alone {
+        var has_ua = false;
+        for s in vts_shm_slots {
+            if !vts_read_snap(s, snap) { continue; }
+            if snap.group != VTS_GRP_UA { continue; }
+            if !has_ua {
+                if any_group { out.push(','); }
+                any_group = true;
+                has_ua = true;
+                out.append("\"::nogroups\":[");
+            } else {
+                out.push(',');
+            }
+            vts_json_upstream_node(out, snap.key[..], snap, true, 0, 0, 0, false, false, L, now_ms);
         }
-        vts_json_upstream_node(out, snap.key[..], snap, true, 0, 0, 0, false, false, L, now_ms);
+        if has_ua { out.push(']'); }
     }
-    if has_ua { out.push(']'); }
 
     if !any_group {
         out.resize(start_len);
@@ -435,7 +526,7 @@ fn vts_render_json(out: u8[>..<]&, L: VtsLoc&) {
     out.push('{');
     vts_json_main(out);
     out.push(',');
-    vts_json_server_zones(out, L, now_ms);
+    let _ = vts_json_server_zones(out, L, now_ms, false);
 
     let fmark = out.len;
     out.push(',');
@@ -444,7 +535,7 @@ fn vts_render_json(out: u8[>..<]&, L: VtsLoc&) {
     if L.stats_by_upstream == 1 {
         let umark = out.len;
         out.push(',');
-        if !vts_json_upstream_zones(out, L, now_ms) { out.resize(umark); }
+        if !vts_json_upstream_zones(out, L, now_ms, true) { out.resize(umark); }
     }
 
     let cmark = out.len;
@@ -722,16 +813,17 @@ fn vts_render_html(out: u8[>..<]&, base_uri: const u8[:]) {
     out.append("<style>body{font-family:system-ui,sans-serif;margin:20px;color:#222}h1{font-size:20px}h2{font-size:16px;margin-top:24px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#f4f4f4}</style>");
     out.append("</head><body><h1>nginx vhost traffic status monitor</h1><div id=\"vts\">Loading...</div><script>");
     out.append("const url=\"");
-    vts_esc_html(out, b);
-    out.append("/format/json\";");
-    out.append("function tbl(cols,rows){let h='<table><thead><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>';for(const r of rows){h+='<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>';}return h+'</tbody></table>';}");
-    out.append("async function load(){try{const d=await(await fetch(url)).json();let o='';");
-    out.append("o+='<h2>Server main</h2>'+tbl(['Host','Version','Active','Reading','Writing','Waiting','Accepted','Handled','Requests'],[[d.hostName,d.nginxVersion,d.connections.active,d.connections.reading,d.connections.writing,d.connections.waiting,d.connections.accepted,d.connections.handled,d.connections.requests]]);");
-    out.append("if(d.serverZones){o+='<h2>Server zones</h2>'+tbl(['Zone','Requests','1xx','2xx','3xx','4xx','5xx','In','Out','Avg ms'],Object.entries(d.serverZones).map(([k,v])=>[k,v.requestCounter,v.responses['1xx'],v.responses['2xx'],v.responses['3xx'],v.responses['4xx'],v.responses['5xx'],v.inBytes,v.outBytes,v.requestMsec]));}");
-    out.append("if(d.filterZones){o+='<h2>Filter zones</h2>';for(const[g,m]of Object.entries(d.filterZones)){o+='<h3>'+g+'</h3>'+tbl(['Name','Requests','2xx','4xx','5xx','In','Out'],Object.entries(m).map(([k,v])=>[k,v.requestCounter,v.responses['2xx'],v.responses['4xx'],v.responses['5xx'],v.inBytes,v.outBytes]));}}");
-    out.append("if(d.upstreamZones){o+='<h2>Upstream zones</h2>';for(const[g,arr]of Object.entries(d.upstreamZones)){o+='<h3>'+g+'</h3>'+tbl(['Server','Requests','2xx','5xx','In','Out','Resp ms'],arr.map(v=>[v.server,v.requestCounter,v.responses['2xx'],v.responses['5xx'],v.inBytes,v.outBytes,v.responseMsec]));}}");
-    out.append("if(d.cacheZones){o+='<h2>Cache zones</h2>'+tbl(['Zone','Max','Used','Hit','Miss','Bypass','Expired','Stale'],Object.entries(d.cacheZones).map(([k,v])=>[k,v.maxSize,v.usedSize,v.responses.hit,v.responses.miss,v.responses.bypass,v.responses.expired,v.responses.stale]));}");
-    out.append("document.getElementById('vts').innerHTML=o;}catch(e){document.getElementById('vts').textContent='Error: '+e;}}load();setInterval(load,2000);");
+    vts_esc_js_str(out, b);
+    out.append("\\/format\\/json\";");
+    out.append("function el(t,txt){const e=document.createElement(t);if(txt!==undefined)e.textContent=String(txt);return e;}");
+    out.append("function tbl(cols,rows){const t=el('table'),th=el('thead'),hr=el('tr'),tb=el('tbody');for(const c of cols)hr.appendChild(el('th',c));th.appendChild(hr);t.appendChild(th);for(const r of rows){const tr=el('tr');for(const v of r)tr.appendChild(el('td',v));tb.appendChild(tr);}t.appendChild(tb);return t;}");
+    out.append("async function load(){const root=document.getElementById('vts');try{const d=await(await fetch(url)).json();const frag=document.createDocumentFragment();");
+    out.append("frag.appendChild(el('h2','Server main'));frag.appendChild(tbl(['Host','Version','Active','Reading','Writing','Waiting','Accepted','Handled','Requests'],[[d.hostName,d.nginxVersion,d.connections.active,d.connections.reading,d.connections.writing,d.connections.waiting,d.connections.accepted,d.connections.handled,d.connections.requests]]));");
+    out.append("if(d.serverZones){frag.appendChild(el('h2','Server zones'));frag.appendChild(tbl(['Zone','Requests','1xx','2xx','3xx','4xx','5xx','In','Out','Avg ms'],Object.entries(d.serverZones).map(([k,v])=>[k,v.requestCounter,v.responses['1xx'],v.responses['2xx'],v.responses['3xx'],v.responses['4xx'],v.responses['5xx'],v.inBytes,v.outBytes,v.requestMsec])));} ");
+    out.append("if(d.filterZones){frag.appendChild(el('h2','Filter zones'));for(const[g,m]of Object.entries(d.filterZones)){frag.appendChild(el('h3',g));frag.appendChild(tbl(['Name','Requests','2xx','4xx','5xx','In','Out'],Object.entries(m).map(([k,v])=>[k,v.requestCounter,v.responses['2xx'],v.responses['4xx'],v.responses['5xx'],v.inBytes,v.outBytes])));}}");
+    out.append("if(d.upstreamZones){frag.appendChild(el('h2','Upstream zones'));for(const[g,arr]of Object.entries(d.upstreamZones)){frag.appendChild(el('h3',g));frag.appendChild(tbl(['Server','Requests','2xx','5xx','In','Out','Resp ms'],arr.map(v=>[v.server,v.requestCounter,v.responses['2xx'],v.responses['5xx'],v.inBytes,v.outBytes,v.responseMsec])));}}");
+    out.append("if(d.cacheZones){frag.appendChild(el('h2','Cache zones'));frag.appendChild(tbl(['Zone','Max','Used','Hit','Miss','Bypass','Expired','Stale'],Object.entries(d.cacheZones).map(([k,v])=>[k,v.maxSize,v.usedSize,v.responses.hit,v.responses.miss,v.responses.bypass,v.responses.expired,v.responses.stale])));} ");
+    out.append("root.replaceChildren(frag);}catch(e){root.textContent='Error: '+e;}}load();setInterval(load,2000);");
     out.append("</script></body></html>");
 }
 
@@ -792,9 +884,9 @@ fn vts_handle_control(r: Req&, L: VtsLoc&, out: u8[>..<]&) {
         if range == 2 {
             out.push('{');
             var ok = false;
-            if grp == VTS_GRP_NO { vts_json_server_zones(out, L, now_ms); ok = true; }
+            if grp == VTS_GRP_NO { ok = vts_json_server_zones(out, L, now_ms, true); }
             else if grp == VTS_GRP_FG { ok = vts_json_filter_zones(out, L, now_ms); }
-            else if grp == VTS_GRP_UG { ok = vts_json_upstream_zones(out, L, now_ms); }
+            else if grp == VTS_GRP_UG { ok = vts_json_upstream_zones(out, L, now_ms, true); }
             else if grp == VTS_GRP_CC { ok = vts_json_cache_zones(out); }
             else if grp == VTS_GRP_UA {
                 var snap = VtsSnap {};
@@ -877,7 +969,7 @@ fn vts_handle_control(r: Req&, L: VtsLoc&, out: u8[>..<]&) {
             else { if vts_reset_slot(slot) { cnt++; } }
         }
     }
-    vts_control_reply(out, cnt > 0, cmd_s, grp_s, zone_s, cnt);
+    vts_control_reply(out, true, cmd_s, grp_s, zone_s, cnt);
 }
 
 // ---- Content Handler Entry Point ----
@@ -895,6 +987,7 @@ fn vts_content(r: Req&, handler: i64) -> i64 {
     if drc != 0 { return drc; }
     vts_wb_flush_all();
 
+    if r.loc < 0 || r.loc >= vts_locs.len { return 500; }
     let L .= vts_locs[r.loc];
     let uri = rq_s(r, r.uri);
     var body: u8[>..<] = [];
